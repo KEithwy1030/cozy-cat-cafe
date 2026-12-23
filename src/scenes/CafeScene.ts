@@ -4,7 +4,8 @@
 // 主流程随后 click() 消费判定；场景再收到 tap 事件做演出。素材缺失走占位纹理。
 import Phaser from 'phaser';
 import {
-  ASSET_PATHS, CAT_FALLBACK_COLORS, GUEST_BUBBLES, STATION_IDS, STATION_VISUAL,
+  ASSET_PATHS, CAT_FALLBACK_COLORS, GUEST_BUBBLES, GUEST_HATS, GUEST_OUTFITS,
+  STATION_IDS, STATION_VISUAL, type StationId,
 } from '../assets';
 import { TAP_RULES, setTapVerdict } from '../sim/economy';
 import { fx, type FxEvent } from './bridge';
@@ -15,8 +16,13 @@ const SLOTS = [
   { x: 740, y: 604 }, { x: 606, y: 616 }, { x: 472, y: 628 }, { x: 338, y: 640 }, { x: 204, y: 652 },
 ];
 const GUEST_TINTS = [0xffffff, 0xf6d8c3, 0xd8e6f6, 0xe6d8f6, 0xd8f6e0, 0xf6e3b4];
-const SCARVES = [0xb5524a, 0x5f9e6e, 0x4a7ab5, 0xe8a34c, 0x9b5fb5, 0xd97b9b];
 const COIN_TARGET = { x: 300, y: 34 }; // 飞向顶部计数器方向
+// combo 放画面中央偏上：左上是 DOM 广告按钮（z-index 永远压 canvas），放那必被遮一半
+const COMBO_Y = 166;
+// 站点摊位排在柜台前一排（顾客队列前面一层），等级越高摊位越大
+const STATION_Y = 430; // 柜台后一排，顾客队列挡不住摊位成长
+const stationXOf = (i: number) => W * (0.1 + i * 0.114);
+const tierOf = (level: number) => Math.min(4, Math.floor(level / 5)); // 每 5 级外观升一档
 
 interface Guest {
   id: number; golden: boolean; state: 'enter' | 'wait' | 'leave';
@@ -28,12 +34,30 @@ interface StaffCat {
   c: Phaser.GameObjects.Container; img: Phaser.GameObjects.Image;
   stationIdx: number; gen: number;
 }
+interface StationParts {
+  c: Phaser.GameObjects.Container; img: Phaser.GameObjects.Image;
+  decor: Phaser.GameObjects.Graphics; sign: Phaser.GameObjects.Text;
+  level: number; tier: number; owned: boolean;
+}
 
 export class CafeScene extends Phaser.Scene {
   private staff: StaffCat[] = [];
   private stationSprites = new Map<string, Phaser.GameObjects.Container>();
+  private stationParts = new Map<string, StationParts>();
+  private levels = new Map<string, number>();
   private owned = new Set<string>();
   private managers = new Set<string>();
+  private decorLayer!: Phaser.GameObjects.Container;
+  private decorStage = -1;
+  private ambient: Phaser.GameObjects.Container[] = [];
+  private ambientShown = 0;
+  private walkers = 0;
+  private crowdScore = 0;
+  private baselineDone = false;
+  private prevOwned = 0;
+  private prevManagers = 0;
+  private lastCelebrateAt = 0;
+  private celebrateBox: Phaser.GameObjects.Container | null = null;
   private rushOverlay!: Phaser.GameObjects.Rectangle;
   private miniRushOverlay!: Phaser.GameObjects.Rectangle;
   private owner!: Phaser.GameObjects.Container;
@@ -99,14 +123,17 @@ export class CafeScene extends Phaser.Scene {
       emitting: false, blendMode: 'ADD',
     }).setDepth(51);
 
+    this.decorLayer = this.add.container(0, 0).setDepth(11);
+    this.makeAmbient();
     this.makeOwner();
     this.layoutStations();
 
-    // combo 显示（左上，字号/颜色随链长膨胀）
-    this.comboTxt = this.add.text(26, 20, '', {
+    // combo 显示（画面中央偏上，避开左上广告按钮与右上事件倒计时）
+    this.comboTxt = this.add.text(W / 2, COMBO_Y, '', {
       fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '30px',
       color: '#fff3d6', stroke: '#8a5a3b', strokeThickness: 5,
-    }).setDepth(62).setAlpha(0);
+      backgroundColor: 'rgba(74,50,32,.72)', padding: { x: 18, y: 6 },
+    }).setOrigin(0.5, 0).setDepth(62).setAlpha(0);
     this.comboBar = this.add.graphics().setDepth(61);
     this.hint = this.add.text(SLOTS[0].x, SLOTS[0].y - 245, '👇', { fontSize: '44px' })
       .setOrigin(0.5).setDepth(63);
@@ -125,7 +152,19 @@ export class CafeScene extends Phaser.Scene {
         const ids = [...this.owned];
         if (!ids.length) return;
         const c = this.stationSprites.get(ids[Math.floor(Math.random() * ids.length)]);
-        if (c) this.sparkEmitter.explode(2, c.x, c.y - 46);
+        if (c) this.sparkEmitter.explode(2, c.x, c.y - 86);
+      },
+    });
+    // 等级/收入从商店 DOM 读（sync 事件只带 owned/managers）：摊位外观与客流据此长
+    this.time.addEvent({ delay: 600, loop: true, callback: () => this.readDomState() });
+    this.time.delayedCall(400, () => this.readDomState());
+    // 客流：店越热闹，背景里路过/进店的顾客越多
+    this.time.addEvent({
+      delay: 1100, loop: true,
+      callback: () => {
+        if (this.crowdScore >= 2 && this.walkers < 3 && Math.random() < this.crowdScore / 9) {
+          this.spawnWalker();
+        }
       },
     });
 
@@ -182,17 +221,16 @@ export class CafeScene extends Phaser.Scene {
     const img = this.add.image(0, -84, this.catKey(`cat-manager-${(n % 4) + 1}`, n));
     this.fitHeight(img, golden ? 182 : 168);
     img.setTint(golden ? 0xffd75d : GUEST_TINTS[n % GUEST_TINTS.length]);
-    const scarf = this.add.graphics();
-    scarf.fillStyle(golden ? 0xf5c542 : SCARVES[n % SCARVES.length], 1);
-    scarf.fillRoundedRect(-28, -106, 56, 14, 7);
-    const bubble = this.add.container(52, -192);
+    // 顾客装扮盖住素材自带的围裙：彩色毛衣 + 帽子 + 挎包，和店员一眼分开
+    const gear = this.customerGear(n, golden);
+    const bubble = this.add.container(56, -196);
     const bg = this.add.graphics();
     bg.fillStyle(0xffffff, 0.95); bg.fillRoundedRect(-27, -25, 54, 46, 15);
     bg.fillTriangle(-6, 20, 8, 20, 0, 34);
     const bubbleTxt = this.add.text(0, -3, golden ? '👑' : Phaser.Utils.Array.GetRandom(GUEST_BUBBLES),
       { fontSize: '27px' }).setOrigin(0.5);
     bubble.add([bg, bubbleTxt]);
-    c.add([shadow, ring, img, scarf, bubble]);
+    c.add([shadow, ring, img, gear, bubble]);
     const guest: Guest = { id: ++this.guestSeq, golden, state: 'enter', c, img, bubble, bubbleTxt, ring };
     this.queue.push(guest);
     // 待机浮动 + 气泡呼吸（程序动画，不吃素材）
@@ -296,6 +334,273 @@ export class CafeScene extends Phaser.Scene {
     }
   }
 
+  /** 顾客装扮（以 168 高顾客为坐标系，脚底为原点）：毛衣盖围裙 + 帽子 + 挎包。 */
+  private customerGear(n: number, golden = false): Phaser.GameObjects.Container {
+    const g = this.add.graphics();
+    const outfit = golden ? 0xf5c542 : GUEST_OUTFITS[n % GUEST_OUTFITS.length];
+    const hat = GUEST_HATS[n % GUEST_HATS.length];
+    // 毛衣（梯形盖住围裙与托盘感）
+    g.fillStyle(outfit, 1);
+    g.fillPoints([
+      { x: -33, y: -90 }, { x: 33, y: -90 }, { x: 47, y: -16 }, { x: -47, y: -16 },
+    ], true);
+    g.fillEllipse(0, -16, 94, 20);
+    g.fillStyle(0xffffff, 0.35);
+    g.fillRoundedRect(-40, -58, 80, 9, 4);
+    g.fillRoundedRect(-44, -38, 88, 9, 4);
+    g.fillStyle(outfit, 1);
+    g.lineStyle(3, 0x5a3a20, 0.35);
+    g.strokeEllipse(0, -90, 48, 17); // 领口
+    g.fillStyle(0xffffff, 0.9);
+    g.fillCircle(0, -72, 4); g.fillCircle(0, -54, 4); // 纽扣
+    // 挎包：斜挎带 + 包身
+    g.lineStyle(7, 0x6b4a2f, 1);
+    g.lineBetween(-28, -86, 44, -44);
+    g.fillStyle(hat, 1);
+    g.fillRoundedRect(26, -56, 44, 38, 10);
+    g.lineStyle(3, 0x5a3a20, 0.4);
+    g.strokeRoundedRect(26, -56, 44, 38, 10);
+    g.lineBetween(26, -42, 70, -42);
+    g.fillStyle(0xf5c542, 1); g.fillCircle(48, -42, 5);
+    // 帽子四款轮换（金色顾客戴皇冠）
+    if (golden) {
+      g.fillStyle(0xf5c542, 1);
+      g.fillPoints([
+        { x: -34, y: -138 }, { x: -34, y: -168 }, { x: -16, y: -148 },
+        { x: 0, y: -176 }, { x: 16, y: -148 }, { x: 34, y: -168 }, { x: 34, y: -138 },
+      ], true);
+      g.fillStyle(0xb5524a, 1); g.fillCircle(0, -146, 6);
+      g.fillStyle(0x4a7ab5, 1); g.fillCircle(-20, -146, 5); g.fillCircle(20, -146, 5);
+    } else if (n % 4 === 0) { // 鸭舌帽
+      g.fillStyle(hat, 1);
+      g.fillEllipse(0, -140, 82, 46);
+      g.fillEllipse(38, -132, 52, 14);
+      g.fillStyle(0xffffff, 0.85); g.fillCircle(0, -160, 6);
+    } else if (n % 4 === 1) { // 毛线帽
+      g.fillStyle(hat, 1);
+      g.fillRoundedRect(-40, -168, 80, 34, 16);
+      g.fillStyle(0xffffff, 0.55); g.fillRoundedRect(-40, -144, 80, 11, 5);
+      g.fillStyle(0xfff8ee, 1); g.fillCircle(0, -172, 12);
+    } else if (n % 4 === 2) { // 蝴蝶结
+      g.fillStyle(hat, 1);
+      g.fillEllipse(-24, -156, 44, 26); g.fillEllipse(24, -156, 44, 26);
+      g.fillStyle(0xffffff, 0.8); g.fillCircle(0, -156, 9);
+    } else { // 草帽
+      g.fillStyle(0xf2d492, 1);
+      g.fillEllipse(0, -138, 104, 20);
+      g.fillEllipse(0, -148, 56, 34);
+      g.fillStyle(hat, 1); g.fillRoundedRect(-28, -146, 56, 9, 4);
+    }
+    return this.add.container(0, 0, [g]);
+  }
+
+  /** 环境顾客（坐在桌边喝咖啡）：店越热闹出现越多，开局为 0。 */
+  private makeAmbient(): void {
+    const spots = [
+      { x: 88, y: 574, s: 0.58 }, { x: 874, y: 574, s: 0.58 },
+      { x: 158, y: 492, s: 0.5 }, { x: 806, y: 492, s: 0.5 },
+      { x: 262, y: 566, s: 0.54 }, { x: 700, y: 566, s: 0.54 },
+      { x: 482, y: 498, s: 0.48 },
+    ];
+    spots.forEach((p, i) => {
+      const c = this.add.container(p.x, p.y).setDepth(14).setVisible(false);
+      const shadow = this.add.ellipse(0, 2, 70, 15, 0x5a3a20, 0.22);
+      const img = this.add.image(0, -48, this.catKey(`cat-manager-${(i % 4) + 1}`, i + 2));
+      this.fitHeight(img, 96);
+      img.setTint(GUEST_TINTS[(i + 2) % GUEST_TINTS.length]);
+      if (p.x > W / 2) img.setFlipX(true);
+      const gear = this.customerGear(i + 3).setScale(96 / 168);
+      const cup = this.add.text(p.x > W / 2 ? -38 : 38, -52, '☕', { fontSize: '22px' }).setOrigin(0.5);
+      c.add([shadow, img, gear, cup]);
+      c.setScale(p.s / 0.58);
+      this.tweens.add({ targets: img, y: -52, duration: 900 + i * 140, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+      this.ambient.push(c);
+    });
+  }
+
+  private spawnWalker(): void {
+    this.walkers += 1;
+    const n = 20 + Math.floor(Math.random() * 40);
+    const fromLeft = Math.random() < 0.5;
+    const y = Phaser.Math.Between(536, 584);
+    const c = this.add.container(fromLeft ? -60 : W + 60, y).setDepth(17);
+    const img = this.add.image(0, -50, this.catKey(`cat-manager-${(n % 4) + 1}`, n));
+    this.fitHeight(img, 100);
+    img.setTint(GUEST_TINTS[n % GUEST_TINTS.length]).setFlipX(!fromLeft);
+    const gear = this.customerGear(n).setScale(100 / 168);
+    if (!fromLeft) gear.setScale(-100 / 168, 100 / 168);
+    c.add([this.add.ellipse(0, 2, 72, 15, 0x5a3a20, 0.22), img, gear]);
+    const bob = this.tweens.add({ targets: c, y: y - 7, duration: 160, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    this.tweens.add({
+      targets: c, x: fromLeft ? W + 60 : -60, duration: Phaser.Math.Between(6500, 9500),
+      ease: 'Linear',
+      onComplete: () => { bob.stop(); c.destroy(); this.walkers -= 1; },
+    });
+  }
+
+  /** 店面成长装饰：地毯变大、灯串、桌椅、OPEN 招牌，随站点/店员/总等级出现。 */
+  private refreshDecor(): void {
+    const totalLevels = [...this.levels.values()].reduce((a, b) => a + b, 0);
+    const stage = this.owned.size * 10 + this.managers.size * 3 + Math.min(9, Math.floor(totalLevels / 10));
+    if (stage === this.decorStage) return;
+    this.decorStage = stage;
+    this.decorLayer.removeAll(true);
+    const g = this.add.graphics();
+    // 地毯随总等级变大（截图一眼看出店长大了）
+    const rugW = 380 + Math.min(380, totalLevels * 9 + this.owned.size * 26);
+    g.fillStyle(0xd98a6a, 0.5); g.fillEllipse(W / 2, 648, rugW, 92);
+    g.lineStyle(4, 0xb5524a, 0.55); g.strokeEllipse(W / 2, 648, rugW - 26, 74);
+    // 灯串：2 站点起一排，5 站点起两排
+    const rows = this.owned.size >= 5 ? 2 : this.owned.size >= 2 ? 1 : 0;
+    for (let r = 0; r < rows; r++) {
+      const y0 = 58 + r * 44;
+      g.lineStyle(3, 0x8a5a3b, 0.7);
+      g.beginPath(); g.moveTo(10, y0); g.lineTo(W / 2, y0 + 46); g.lineTo(W - 10, y0); g.strokePath();
+      for (let i = 0; i <= 18; i++) {
+        const t = i / 18;
+        const x = 10 + t * (W - 20);
+        const y = y0 + Math.sin(t * Math.PI) * 46;
+        g.fillStyle(i % 3 === 0 ? 0xf2a7bb : 0xffd75d, 0.95);
+        g.fillCircle(x, y + 9, 7);
+        g.fillStyle(0xfff3d6, 0.5); g.fillCircle(x, y + 9, 13);
+      }
+    }
+    // 桌椅：站点越多桌椅越多
+    const tables: { x: number; y: number }[] = [];
+    if (this.owned.size >= 2) tables.push({ x: 88, y: 574 });
+    if (this.owned.size >= 4) tables.push({ x: 874, y: 574 });
+    if (this.owned.size >= 6) tables.push({ x: 158, y: 492 }, { x: 806, y: 492 });
+    if (this.owned.size >= 8) tables.push({ x: 482, y: 498 });
+    for (const t of tables) {
+      g.fillStyle(0x8a5a3b, 1);
+      g.fillRoundedRect(t.x - 52, t.y - 34, 18, 40, 6);
+      g.fillRoundedRect(t.x + 34, t.y - 34, 18, 40, 6);
+      g.fillStyle(0xa9744f, 1); g.fillRect(t.x - 5, t.y - 26, 10, 30);
+      g.fillStyle(0xfff3d6, 1); g.fillEllipse(t.x, t.y - 28, 104, 26);
+      g.lineStyle(3, 0x8a5a3b, 0.8); g.strokeEllipse(t.x, t.y - 28, 104, 26);
+    }
+    this.decorLayer.add(g);
+    if (this.managers.size >= 1) {
+      const sign = this.add.text(848, 148, this.zh() ? '🐾 营业中' : '🐾 OPEN', {
+        fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '24px', color: '#fff3d6',
+        backgroundColor: '#b5524a', padding: { x: 14, y: 7 },
+      }).setOrigin(0.5).setScale(0.85 + this.owned.size * 0.06);
+      this.tweens.add({ targets: sign, rotation: 0.045, duration: 1100, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+      this.decorLayer.add(sign);
+    }
+    if (this.owned.size >= 4) {
+      const plants = this.add.text(52, 452, '🪴', { fontSize: '52px' }).setOrigin(0.5);
+      const plants2 = this.add.text(W - 52, 452, '🌿', { fontSize: '52px' }).setOrigin(0.5);
+      this.decorLayer.add([plants, plants2]);
+    }
+  }
+
+  private zh(): boolean {
+    const hint = document.getElementById('tap-hint')?.textContent ?? '';
+    return /[\u4e00-\u9fff]/.test(hint);
+  }
+
+  /** 里程碑全屏小演出：暖光 + 大横幅 + 金币雨 + 全场跳。 */
+  private celebrate(title: string, sub: string): void {
+    this.lastCelebrateAt = Date.now();
+    const flash = this.add.rectangle(W / 2, H / 2, W, H, 0xfff3c4, 0.45).setDepth(68);
+    this.tweens.add({ targets: flash, alpha: 0, duration: 800, onComplete: () => flash.destroy() });
+    this.celebrateBox?.destroy();
+    const g = this.add.graphics();
+    g.fillStyle(0xfff8ee, 0.97); g.fillRoundedRect(-320, -78, 640, 156, 30);
+    g.lineStyle(6, 0xf5c542, 1); g.strokeRoundedRect(-320, -78, 640, 156, 30);
+    const t1 = this.add.text(0, -34, title, {
+      fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '46px', color: '#b5524a',
+    }).setOrigin(0.5);
+    const t2 = this.add.text(0, 28, sub, {
+      fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '26px', color: '#8a5a3b',
+    }).setOrigin(0.5);
+    const box = this.add.container(W / 2, H * 0.36, [g, t1, t2]).setDepth(70).setScale(0.3).setAlpha(0);
+    this.celebrateBox = box;
+    this.tweens.add({ targets: box, scale: 1, alpha: 1, duration: 340, ease: 'Back.easeOut' });
+    this.tweens.add({
+      targets: box, alpha: 0, y: H * 0.32, delay: 1900, duration: 450,
+      onComplete: () => { box.destroy(); if (this.celebrateBox === box) this.celebrateBox = null; },
+    });
+    for (let i = 0; i < 3; i++) {
+      this.time.delayedCall(i * 220, () => {
+        this.coinEmitter.explode(18, W * (0.3 + i * 0.2), H * 0.42);
+        this.sparkEmitter.explode(10, W * (0.3 + i * 0.2), H * 0.36);
+      });
+    }
+    this.queue.forEach((guest) => this.tweens.add(
+      { targets: guest.c, y: guest.c.y - 26, duration: 200, yoyo: true, ease: 'Quad.easeOut' }));
+    this.ownerWave();
+  }
+
+  /** 从商店 DOM 读等级与收入（sync 不带等级）：驱动摊位外观、客流、里程碑。 */
+  private readDomState(): void {
+    const metas = document.querySelectorAll('.station .s-meta');
+    if (metas.length < STATION_IDS.length) return;
+    let changed = false;
+    STATION_IDS.forEach((id, i) => {
+      const text = metas[i]?.textContent ?? '';
+      const m = text.match(/Lv\.(\d+)|(\d+)\s*级/);
+      const level = m ? Number(m[1] ?? m[2]) : 0;
+      const prev = this.levels.get(id) ?? 0;
+      if (level !== prev) {
+        this.levels.set(id, level);
+        changed = true;
+        if (this.baselineDone && tierOf(level) > tierOf(prev) && level >= 5) {
+          this.celebrate(
+            `${STATION_VISUAL[id].emoji} Lv.${level}`,
+            this.zh() ? '摊位升级了！店面又大了一圈 🎉' : 'Stall upgraded — the café grew! 🎉',
+          );
+        }
+      }
+    });
+    // owned/managers 也以 DOM 为准兜底（初始 sync 可能丢失，成长不能隐形）
+    const hireBtns = document.querySelectorAll('.station .hire-btn');
+    const domOwned = new Set(STATION_IDS.filter((id) => (this.levels.get(id) ?? 0) > 0));
+    const domManagers = new Set(STATION_IDS.filter((_, i) => hireBtns[i]?.classList.contains('done')));
+    if (domOwned.size !== this.owned.size || domManagers.size !== this.managers.size
+      || [...domOwned].some((id) => !this.owned.has(id))) {
+      this.owned = domOwned; this.managers = domManagers; changed = true;
+      if (this.baselineDone) {
+        if (this.prevManagers === 0 && this.managers.size >= 1) {
+          this.celebrate(
+            this.zh() ? '🐾 首位店员入职！' : '🐾 First staff hired!',
+            this.zh() ? '咖啡馆热闹起来了，顾客变多了 🎉' : 'The café is buzzing — more guests! 🎉',
+          );
+        } else if (this.prevOwned < 4 && this.owned.size >= 4) {
+          this.celebrate(
+            this.zh() ? '🏪 4 个站点！' : '🏪 4 stations!',
+            this.zh() ? '店面扩大了，桌椅灯串都加上了 🎉' : 'The café expanded — tables & lights! 🎉',
+          );
+        }
+      }
+      this.prevOwned = this.owned.size;
+      this.prevManagers = this.managers.size;
+    }
+    const rateText = document.getElementById('rate')?.textContent ?? '';
+    const rm = rateText.match(/([\d.]+)\s*([KMBTQ]?)/);
+    const rate = rm ? Number(rm[1]) * ({ K: 1e3, M: 1e6, B: 1e9, T: 1e12, Q: 1e15 }[rm[2]] ?? 1) : 0;
+    this.crowdScore = this.managers.size * 1.5 + this.owned.size * 0.7 + Math.log10(rate + 1);
+    const wantAmbient = Math.max(0, Math.min(this.ambient.length,
+      Math.floor(this.crowdScore) - (this.managers.size === 0 ? 2 : 0)));
+    if (wantAmbient !== this.ambientShown) {
+      this.ambientShown = wantAmbient;
+      this.ambient.forEach((c, i) => {
+        const show = i < wantAmbient;
+        if (show && !c.visible) {
+          c.setVisible(true).setAlpha(0);
+          this.tweens.add({ targets: c, alpha: 1, duration: 500 });
+        } else if (!show) c.setVisible(false);
+      });
+    }
+    if (changed) { this.layoutStations(); this.refreshDecor(); }
+    if (!this.baselineDone) {
+      this.baselineDone = true;
+      this.prevOwned = this.owned.size;
+      this.prevManagers = this.managers.size;
+    }
+  }
+
   // ---------- combo ----------
   private bumpCombo(hit: boolean): void {
     const prev = this.chain;
@@ -304,14 +609,18 @@ export class CafeScene extends Phaser.Scene {
       this.startMiniRush();
     } else if (hit && Math.floor(this.chain) > 0 && Math.floor(this.chain) % 10 === 0
       && Math.floor(prev) % 10 !== 0) {
-      this.floater(W / 2, 150, `🔥 ${Math.floor(this.chain)} COMBO!`, 40, '#ffb347');
+      this.floater(W / 2, 262, `🔥 ${Math.floor(this.chain)} COMBO!`, 40, '#ffb347');
     }
     if (!hit && prev >= 5) {
       this.comboTxt.setColor('#ff9d8a');
       this.time.delayedCall(350, () => this.drawCombo(true));
     }
     this.drawCombo(true);
-    if (hit) this.tweens.add({ targets: this.comboTxt, scale: 1.18, duration: 90, yoyo: true, ease: 'Quad.easeOut' });
+    if (hit) {
+      this.tweens.killTweensOf(this.comboTxt);
+      this.comboTxt.setScale(1).setAlpha(1).setY(COMBO_Y);
+      this.tweens.add({ targets: this.comboTxt, scale: 1.18, duration: 90, yoyo: true, ease: 'Quad.easeOut' });
+    }
   }
 
   private drawCombo(force = false): void {
@@ -327,18 +636,19 @@ export class CafeScene extends Phaser.Scene {
     if (force || this.comboTxt.text !== `🔥 ${n} COMBO +${pct}%`) {
       this.comboTxt.setText(`🔥 ${n} COMBO +${pct}%`).setFontSize(size).setColor(color).setAlpha(1);
     }
-    // 链条进度条：满 25 触发 Rush
-    const w = 190 * Math.min(1, this.chain / TAP_RULES.comboRushAt);
+    // 链条进度条（居中于 combo 大字下方）：满 25 触发 Rush
+    const w = 230 * Math.min(1, this.chain / TAP_RULES.comboRushAt);
+    const barY = COMBO_Y + size + 22;
     this.comboBar.clear();
-    this.comboBar.fillStyle(0x5a3a20, 0.45); this.comboBar.fillRoundedRect(28, 20 + size + 12, 190, 10, 5);
+    this.comboBar.fillStyle(0x5a3a20, 0.55); this.comboBar.fillRoundedRect(W / 2 - 115, barY, 230, 11, 5);
     this.comboBar.fillStyle(this.chain >= 25 ? 0xffd75d : 0xff8c42, 0.95);
-    this.comboBar.fillRoundedRect(28, 20 + size + 12, Math.max(10, w), 10, 5);
+    this.comboBar.fillRoundedRect(W / 2 - 115, barY, Math.max(11, w), 11, 5);
   }
 
   private breakCombo(): void {
-    this.floater(120, 110, 'combo 💨', 24, '#d8c8b0');
-    this.tweens.add({ targets: this.comboTxt, alpha: 0, y: 34, duration: 420,
-      onComplete: () => { this.comboTxt.setY(20); this.chainShown = false; this.comboBar.clear(); } });
+    this.floater(W / 2, COMBO_Y - 18, 'combo 💨', 24, '#d8c8b0');
+    this.tweens.add({ targets: this.comboTxt, alpha: 0, y: COMBO_Y + 16, duration: 420,
+      onComplete: () => { this.comboTxt.setY(COMBO_Y); this.chainShown = false; this.comboBar.clear(); } });
   }
 
   private startMiniRush(): void {
@@ -358,7 +668,7 @@ export class CafeScene extends Phaser.Scene {
   }
 
   // ---------- 猫（店长 + 店员）：端盘、走动、尾巴、眨眼、挤压拉伸 ----------
-  private makeCatContainer(key: string, idx: number, height: number, trayEmoji: string):
+  private makeCatContainer(key: string, idx: number, height: number, trayEmoji: string, staff = false):
     { c: Phaser.GameObjects.Container; img: Phaser.GameObjects.Image } {
     const c = this.add.container(0, 0);
     const shadow = this.add.ellipse(0, 2, height * 0.62, 18, 0x5a3a20, 0.25);
@@ -376,7 +686,23 @@ export class CafeScene extends Phaser.Scene {
     const cup = this.add.text(0, -8, trayEmoji, { fontSize: '30px' }).setOrigin(0.5);
     tray.add([plate, cup]);
     this.tweens.add({ targets: tray, y: tray.y - 5, rotation: 0.06, duration: 380, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
-    c.add([shadow, tail, img, tray]);
+    const parts: Phaser.GameObjects.GameObject[] = [shadow, tail, img, tray];
+    if (staff) {
+      // 店员标志：白厨师帽 + 红领巾（顾客是彩帽毛衣挎包，一眼分开）
+      const u = height / 122;
+      const toque = this.add.graphics();
+      toque.fillStyle(0xffffff, 1);
+      toque.fillCircle(-19 * u, -116 * u, 17 * u);
+      toque.fillCircle(0, -126 * u, 20 * u);
+      toque.fillCircle(19 * u, -116 * u, 17 * u);
+      toque.fillRoundedRect(-27 * u, -114 * u, 54 * u, 17 * u, 6 * u);
+      toque.lineStyle(2.5, 0xd8c6a8, 1);
+      toque.strokeRoundedRect(-27 * u, -114 * u, 54 * u, 17 * u, 6 * u);
+      toque.fillStyle(0xb5524a, 1);
+      toque.fillTriangle(-13 * u, -72 * u, 13 * u, -72 * u, 0, -52 * u);
+      parts.push(toque);
+    }
+    c.add(parts);
     // 眨眼（快速挤压）+ 呼吸
     const baseY = img.scaleY;
     this.tweens.add({ targets: img, scaleY: baseY * 1.03, duration: 1350, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
@@ -401,22 +727,33 @@ export class CafeScene extends Phaser.Scene {
         targets: c, x: nx, duration: Math.abs(nx - c.x) * 11 + 700, ease: 'Sine.easeInOut',
         onComplete: () => this.time.delayedCall(Phaser.Math.Between(1200, 3000), stroll),
       });
-      this.tweens.add({ targets: c, y: c.y - 6, duration: 170, yoyo: true, repeat: 4, ease: 'Sine.easeInOut' });
+      this.tweens.add({ targets: c, y: H * 0.76 - 6, duration: 170, yoyo: true, repeat: 4, ease: 'Sine.easeInOut',
+        onComplete: () => c.setY(H * 0.76) });
     };
     this.time.delayedCall(1400, stroll);
   }
 
+  private ownerWaving = false;
   private ownerWave(): void {
+    if (this.ownerWaving) return; // 连点时防挤压 tween 叠加把店长拉变形
+    this.ownerWaving = true;
     const s = this.ownerImg.scaleX;
-    this.tweens.add({ targets: this.ownerImg, scaleX: s * 1.1, rotation: 0.07, duration: 95, yoyo: true });
-    this.tweens.add({ targets: this.owner, y: this.owner.y - 12, duration: 130, yoyo: true, ease: 'Quad.easeOut' });
+    const homeY = H * 0.76; // 固定回家坐标，连点不许把店长一步步顶上天花板
+    this.tweens.add({
+      targets: this.ownerImg, scaleX: s * 1.1, rotation: 0.07, duration: 95, yoyo: true,
+      onComplete: () => { this.ownerImg.setScale(s, this.ownerImg.scaleY).setRotation(0); this.ownerWaving = false; },
+    });
+    this.tweens.add({
+      targets: this.owner, y: homeY - 12, duration: 130, yoyo: true, ease: 'Quad.easeOut',
+      onComplete: () => this.owner.setY(homeY),
+    });
   }
 
   private layoutCats(): void {
     const want = STATION_IDS.filter((id) => this.managers.has(id));
     while (this.staff.length < want.length) {
       const i = this.staff.length;
-      const { c, img } = this.makeCatContainer(`cat-manager-${(i % 4) + 1}`, i + 1, 122, ['🥛', '☕', '🥐', '🍰'][i % 4]);
+      const { c, img } = this.makeCatContainer(`cat-manager-${(i % 4) + 1}`, i + 1, 122, ['🥛', '☕', '🥐', '🍰'][i % 4], true);
       c.setPosition(-70, 616).setDepth(18);
       const cat: StaffCat = { c, img, stationIdx: STATION_IDS.indexOf(want[i]), gen: 0 };
       this.staff.push(cat);
@@ -443,7 +780,7 @@ export class CafeScene extends Phaser.Scene {
   private staffLoop(cat: StaffCat): void {
     if (!cat.c.active) return;
     // 在自家站点 ↔ 队首顾客之间端盘往返，站点运转看得见
-    const stationX = W * (0.1 + cat.stationIdx * 0.114);
+    const stationX = stationXOf(cat.stationIdx);
     const stops = [stationX, SLOTS[0].x - 70, stationX, W * 0.5];
     const next = stops[Math.floor(Math.random() * stops.length)];
     this.staffWalk(cat, next, 616, () => {
@@ -503,24 +840,117 @@ export class CafeScene extends Phaser.Scene {
     });
   }
 
-  // ---------- 站点 ----------
+  // ---------- 站点摊位（成长可见：每 5 级变大一档） ----------
   private layoutStations(): void {
     STATION_IDS.forEach((id, i) => {
-      let c = this.stationSprites.get(id);
-      const x = W * (0.1 + i * 0.114), y = H * 0.9;
-      if (!c) {
+      let parts = this.stationParts.get(id);
+      if (!parts) {
         const key = this.textures.exists(`station-${id}`) && this.textures.get(`station-${id}`).key !== '__MISSING'
           ? `station-${id}` : `station-fallback-${id}`;
+        const decor = this.add.graphics();
         const img = this.add.image(0, 0, key);
-        this.fitHeight(img, 86);
-        c = this.add.container(x, y, [img]).setDepth(15);
+        const sign = this.add.text(0, 0, '', {
+          fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '20px', color: '#fff3d6',
+          backgroundColor: '#8a5a3b', padding: { x: 10, y: 4 },
+        }).setOrigin(0.5);
+        const c = this.add.container(stationXOf(i), STATION_Y, [decor, img, sign]).setDepth(13);
+        parts = { c, img, decor, sign, level: -1, tier: -1, owned: false };
+        this.stationParts.set(id, parts);
         this.stationSprites.set(id, c);
-        this.tweens.add({ targets: img, y: -6, duration: 1200 + i * 130, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
       }
       const has = this.owned.has(id);
-      c.setAlpha(has ? 1 : 0.28).setScale(has ? 1 : 0.72);
+      const level = has ? Math.max(1, this.levels.get(id) ?? 1) : 0;
+      if (parts.level === level && parts.owned === has) return;
+      parts.level = level; parts.owned = has; parts.tier = tierOf(level);
+      this.drawStation(id, parts);
     });
     this.layoutCats();
+    this.refreshDecor();
+  }
+
+  private drawStation(id: StationId, p: StationParts): void {
+    const { decor: g, img, sign, c } = p;
+    const tier = p.tier;
+    g.clear();
+    if (!p.owned) { // 未解锁：灰色小剪影，不抢戏
+      this.fitHeight(img, 62);
+      img.setPosition(0, -14).setAlpha(0.22).setTint(0xbfb3a4);
+      sign.setVisible(false);
+      c.setDepth(12);
+      return;
+    }
+    const imgH = 98 + tier * 18; // Lv1≈98 → Lv20+≈170，截图对比明显
+    const stallW = 100 + tier * 16;
+    const topY = 16 - imgH;
+    img.clearTint().setAlpha(1);
+    this.fitHeight(img, imgH);
+    img.setPosition(0, 16 - imgH / 2);
+    c.setDepth(13 + tier * 0.2);
+    // 柜台底座
+    g.fillStyle(0x8a5a3b, 1);
+    g.fillRoundedRect(-stallW / 2, 12, stallW, 30, 8);
+    g.fillStyle(0xa9744f, 1);
+    g.fillRoundedRect(-stallW / 2 - 4, 6, stallW + 8, 14, 7);
+    g.fillStyle(0xfff3d6, 0.35);
+    for (let k = 0; k < 3 + tier; k++) {
+      g.fillRect(-stallW / 2 + 10 + k * ((stallW - 20) / (2 + tier)), 24, 12, 12);
+    }
+    // 支柱（1 档起）+ 遮阳棚（条纹 + 波浪边）
+    if (tier >= 1) {
+      g.fillStyle(0x6b4a2f, 1);
+      g.fillRect(-stallW / 2 + 2, topY - 6, 7, imgH - 4);
+      g.fillRect(stallW / 2 - 9, topY - 6, 7, imgH - 4);
+    }
+    const awnY = topY - 16;
+    const awnW = stallW + 18;
+    const stripes = 6 + tier;
+    for (let k = 0; k < stripes; k++) {
+      g.fillStyle(k % 2 ? 0xfff3d6 : STATION_VISUAL[id].color, 1);
+      const sx = -awnW / 2 + (awnW / stripes) * k;
+      g.fillRect(sx, awnY, awnW / stripes + 1, 20);
+      g.fillCircle(sx + awnW / stripes / 2, awnY + 20, awnW / stripes / 2);
+    }
+    g.lineStyle(3, 0x8a5a3b, 0.65);
+    g.lineBetween(-awnW / 2, awnY, awnW / 2, awnY);
+    // 灯串（2 档起，档越高灯越多）
+    if (tier >= 2) {
+      const bulbs = 4 + tier * 2;
+      g.lineStyle(2.5, 0x8a5a3b, 0.8);
+      g.beginPath();
+      g.moveTo(-awnW / 2, awnY + 26);
+      g.lineTo(0, awnY + 42);
+      g.lineTo(awnW / 2, awnY + 26);
+      g.strokePath();
+      for (let k = 0; k <= bulbs; k++) {
+        const t = k / bulbs;
+        const x = -awnW / 2 + t * awnW;
+        const y = awnY + 26 + Math.sin(t * Math.PI) * 16;
+        g.fillStyle(0xffd75d, 0.45); g.fillCircle(x, y + 6, 11);
+        g.fillStyle(k % 2 ? 0xf2a7bb : 0xffd75d, 1); g.fillCircle(x, y + 6, 6);
+      }
+    }
+    // 星星点缀（3 档起）+ 金边（4 档）
+    if (tier >= 3) {
+      g.fillStyle(0xffd75d, 1);
+      for (const sx of [-stallW / 2 - 6, stallW / 2 + 6]) {
+        const pts: { x: number; y: number }[] = [];
+        for (let k = 0; k < 10; k++) {
+          const r = k % 2 ? 6 : 14;
+          const a = -Math.PI / 2 + (k * Math.PI) / 5;
+          pts.push({ x: sx + Math.cos(a) * r, y: topY + 26 + Math.sin(a) * r });
+        }
+        g.fillPoints(pts, true);
+      }
+    }
+    if (tier >= 4) {
+      g.lineStyle(5, 0xf5c542, 1);
+      g.strokeRoundedRect(-stallW / 2 - 8, awnY - 34, stallW + 16, imgH + 62, 18);
+    }
+    // 招牌：emoji + 等级，档越高招牌越大
+    sign.setVisible(true)
+      .setText(`${STATION_VISUAL[id].emoji} Lv.${p.level}`)
+      .setFontSize(19 + tier * 3)
+      .setPosition(0, awnY - 20);
   }
 
   private onFx(e: FxEvent): void {
@@ -540,14 +970,29 @@ export class CafeScene extends Phaser.Scene {
         break;
       }
       case 'buy': {
+        // 立刻长一级（DOM 轮询随后对账）：升档当场演出
+        const prev = this.levels.get(e.stationId) ?? 0;
+        this.levels.set(e.stationId, prev + 1);
+        this.owned.add(e.stationId);
+        this.layoutStations();
         const c = this.stationSprites.get(e.stationId);
         if (c) {
-          this.tweens.add({ targets: c, scale: 1.45, duration: 160, yoyo: true, ease: 'Back.easeOut' });
-          this.coinEmitter.explode(12, c.x, c.y - 30);
+          this.tweens.add({ targets: c, scale: 1.28, duration: 170, yoyo: true, ease: 'Back.easeOut' });
+          this.coinEmitter.explode(12, c.x, c.y - 70);
+        }
+        if (prev + 1 >= 5 && tierOf(prev + 1) > tierOf(prev)) {
+          const id = e.stationId as StationId;
+          this.celebrate(
+            `${STATION_VISUAL[id]?.emoji ?? '🏪'} Lv.${prev + 1}`,
+            this.zh() ? '摊位升级了！店面又大了一圈 🎉' : 'Stall upgraded — the café grew! 🎉',
+          );
         }
         break;
       }
-      case 'hire': this.coinEmitter.explode(16, W * 0.2, H * 0.7); break;
+      case 'hire': {
+        this.coinEmitter.explode(16, W * 0.2, H * 0.7);
+        break;
+      }
       case 'rush':
         this.tweens.add({ targets: this.rushOverlay, alpha: e.on ? 0.22 : 0, duration: 600 });
         if (e.on) {
@@ -563,20 +1008,47 @@ export class CafeScene extends Phaser.Scene {
           speedX: { min: -40, max: 40 }, rotate: { min: 0, max: 360 },
           scale: { start: 0.9, end: 0.4 }, quantity: 3, frequency: 60, stopAfter: 90,
         }).setDepth(60);
+        this.celebrate(
+          this.zh() ? '⭐ 声望升级！' : '⭐ Prestige!',
+          this.zh() ? '重新开张，星星让每一杯都更值钱 ✨' : 'Reopened — stars boost every cup ✨',
+        );
+        this.prevOwned = 0; this.prevManagers = 0;
         break;
       }
       case 'milestone': {
-        const flash = this.add.rectangle(W / 2, H / 2, W, H, 0xfff3c4, 0.5).setDepth(55);
-        this.tweens.add({ targets: flash, alpha: 0, duration: 700, onComplete: () => flash.destroy() });
-        this.coinEmitter.explode(22, W / 2, H * 0.45);
-        break;
-      }
-      case 'sync':
-        if (e.owned.length || e.managers.length) {
-          this.owned = new Set(e.owned); this.managers = new Set(e.managers);
-          this.layoutStations();
+        // 通用里程碑只做小演出；大横幅留给首店员/4 站点/声望/摊位升档
+        if (Date.now() - this.lastCelebrateAt > 2600) {
+          const flash = this.add.rectangle(W / 2, H / 2, W, H, 0xfff3c4, 0.4).setDepth(55);
+          this.tweens.add({ targets: flash, alpha: 0, duration: 700, onComplete: () => flash.destroy() });
+          this.coinEmitter.explode(22, W / 2, H * 0.45);
+          this.floater(W / 2, 300, '🎉', 52, '#ffd75d');
         }
         break;
+      }
+      case 'sync': {
+        // 场景 create 发的空 sync 会在 main 回应真实 sync 后才轮到自己处理，
+        // 基线未建立前忽略空 sync，免得把刚同步的已购状态清掉（demo/老存档）
+        if (!this.baselineDone && e.owned.length === 0 && e.managers.length === 0) break;
+        const wasBaseline = this.baselineDone;
+        this.owned = new Set(e.owned); this.managers = new Set(e.managers);
+        this.layoutStations();
+        if (wasBaseline) {
+          if (this.prevManagers === 0 && this.managers.size >= 1) {
+            this.celebrate(
+              this.zh() ? '🐾 首位店员入职！' : '🐾 First staff hired!',
+              this.zh() ? '咖啡馆热闹起来了，顾客变多了 🎉' : 'The café is buzzing — more guests! 🎉',
+            );
+          } else if (this.prevOwned < 4 && this.owned.size >= 4) {
+            this.celebrate(
+              this.zh() ? '🏪 4 个站点！' : '🏪 4 stations!',
+              this.zh() ? '店面扩大了，桌椅灯串都加上了 🎉' : 'The café expanded — tables & lights! 🎉',
+            );
+          }
+        }
+        this.prevOwned = this.owned.size;
+        this.prevManagers = this.managers.size;
+        break;
+      }
     }
   }
 

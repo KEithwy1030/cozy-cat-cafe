@@ -107,14 +107,33 @@ export const BALANCE = {
   specClickFeedSec: 0.6,
   specRushSurgeMultiplier: 5,
   specCritLinkSec: 12,
-  specVipLinkSec: 550,
+  specVipLinkSec: 380,
   specOfflineOnlineMultiplier: 1.25,
   specOfflineExtraMultiplier: 4,
-  specPawSurgeMultiplier: 34,
+  specPawSurgeMultiplier: 22,
   specManagerSynergyPerManager: 0.15,
   specManualMasterMultiplier: 5,
   specStarResonancePerStar: 0.02,
   specStarResonanceCap: 1,
+  /** Manager guest service (the idle flip): once any cat manager is hired,
+   *  managers auto-serve the guest queue — the same pool tapping serves.
+   *  Guest pay = this share of managed stations' calm raw output, fading
+   *  as managed output grows (share / (1 + managedRaw/fadeRaw)): at the
+   *  first hire auto income lands at ~2-3x a normal tapping rate, while
+   *  late game (station output already dwarfs tapping) the pool is a
+   *  bounded bonus that cannot blow up route spread or prestige pacing. */
+  managerGuestShare: 3.0,
+  managerGuestFadeRaw: 25,
+  /** Early path (picked right after the first station, re-picked free on
+   *  prestige, switchable mid-run for coins): Golden Claw doubles tap crit
+   *  damage; Quick Paws speeds manager guest service and lets unmanaged
+   *  stations self-serve at this fraction. Mechanism, not percentages. */
+  earlyGoldenCritMultiplier: 2,
+  earlyQuickGuestMultiplier: 1.6,
+  earlyQuickSelfServe: 0.2,
+  /** Mid-run path switch cost: max(this, 25% of coins on hand) — it hurts. */
+  earlySwitchMinCost: 400,
+  earlySwitchCoinFraction: 0.25,
 } as const;
 
 export const STATIONS: StationDef[] = [
@@ -166,6 +185,11 @@ export const UPGRADES: UpgradeDef[] = [
   { id: 'rushHourPlus', kind: 'event', name: 'Rush Hour+', nameKey: 'upgrade.rushHourPlus.name', descKey: 'upgrade.rushHourPlus.desc', cost: 150000, multiplier: 4 / 3 },
   { id: 'vipMagnet', kind: 'event', name: 'VIP Magnet', nameKey: 'upgrade.vipMagnet.name', descKey: 'upgrade.vipMagnet.desc', cost: 2000000, multiplier: 2 },
   { id: 'goldenPawPlus', kind: 'event', name: 'Golden Paw+', nameKey: 'upgrade.goldenPawPlus.name', descKey: 'upgrade.goldenPawPlus.desc', cost: 40000000, multiplier: 1.5 },
+  // Path switches: shown only for the path you did NOT pick; buyUpgrade
+  // intercepts these ids and charges earlyPathSwitchCost instead of `cost`
+  // (sentinel keeps greedy/random bots from flip-flopping paths).
+  { id: 'switchGoldenClaw', kind: 'event', name: 'Switch to Golden Claw', nameKey: 'upgrade.switchGoldenClaw.name', descKey: 'upgrade.switchGoldenClaw.desc', cost: 1e18, multiplier: 1 },
+  { id: 'switchQuickPaws', kind: 'event', name: 'Switch to Quick Paws', nameKey: 'upgrade.switchQuickPaws.name', descKey: 'upgrade.switchQuickPaws.desc', cost: 1e18, multiplier: 1 },
 ];
 
 export const UPGRADE_BY_ID: Record<string, UpgradeDef> = Object.fromEntries(
@@ -227,6 +251,37 @@ export const TALENTS: TalentDef[] = [
 export const TALENT_BY_ID: Record<string, TalentDef> = Object.fromEntries(
   TALENTS.map((t) => [t.id, t]),
 );
+
+// Early path: the first real decision, offered the moment the first station
+// is bought. Stored as an extra state field (schema stays v1, like
+// serveCount); prestige clears it so each run re-picks free.
+export type EarlyPathId = 'goldenClaw' | 'quickPaws';
+export const EARLY_PATHS: { id: EarlyPathId; name: string; nameKey: string; descKey: string }[] = [
+  { id: 'goldenClaw', name: 'Golden Claw', nameKey: 'path.goldenClaw.name', descKey: 'path.goldenClaw.desc' },
+  { id: 'quickPaws', name: 'Quick Paws', nameKey: 'path.quickPaws.name', descKey: 'path.quickPaws.desc' },
+];
+export function earlyPath(state: GameState): EarlyPathId | null {
+  const v = (state as unknown as { earlyPath?: string }).earlyPath;
+  return v === 'goldenClaw' || v === 'quickPaws' ? v : null;
+}
+function setEarlyPath(state: GameState, id: EarlyPathId | null): void {
+  (state as unknown as { earlyPath?: string | null }).earlyPath = id;
+}
+/** True once any station is owned and no path picked yet this run. */
+export function pendingEarlyPath(state: GameState): boolean {
+  return !earlyPath(state) && STATIONS.some((s) => state.stations[s.id].owned > 0);
+}
+export function chooseEarlyPath(state: GameState, id: string): BuyResult {
+  if (!EARLY_PATHS.some((p) => p.id === id)) return { ok: false, cost: 0, reason: 'unknown' };
+  if (earlyPath(state)) return { ok: false, cost: 0, reason: 'alreadyOwned' };
+  if (!pendingEarlyPath(state)) return { ok: false, cost: 0, reason: 'locked' };
+  setEarlyPath(state, id as EarlyPathId);
+  return { ok: true, cost: 0 };
+}
+export function earlyPathSwitchCost(state: GameState): number {
+  return Math.ceil(Math.max(BALANCE.earlySwitchMinCost,
+    state.coins * BALANCE.earlySwitchCoinFraction));
+}
 
 export const EVENTS: EventDef[] = [
   { id: 'rushHour', name: 'Rush Hour', nameKey: 'event.rushHour.name', descKey: 'event.rushHour.desc', durationSec: BALANCE.rushDurationSec },
@@ -370,6 +425,8 @@ export function migrateSave(raw: unknown, nowEpochMs: number = Date.now()): Game
         ? data.pendingTalentOffer.filter((id) => TALENT_BY_ID[id]) : [];
       merged.tapCombo = typeof data.tapCombo === 'number' ? data.tapCombo : 0;
       merged.tapFrenzy = typeof data.tapFrenzy === 'number' ? data.tapFrenzy : 0;
+      const ep = (data as { earlyPath?: unknown }).earlyPath;
+      setEarlyPath(merged, ep === 'goldenClaw' || ep === 'quickPaws' ? ep : null);
       return merged;
     }
     default:
@@ -484,7 +541,7 @@ export function baseMultiplier(state: GameState): number {
 /** Raw coins/sec of one station: units x base x milestones x its upgrades
  *  x specialization branch x manager talents. Surge branches read the live
  *  event clocks, so raw output genuinely spikes during their event. */
-export function stationRawOutput(state: GameState, id: StationId): number {
+export function stationRawOutput(state: GameState, id: StationId, calm = false): number {
   const def = STATION_BY_ID[id];
   const st = state.stations[id];
   let mult = milestoneMultiplier(st.owned);
@@ -495,10 +552,10 @@ export function stationRawOutput(state: GameState, id: StationId): number {
   switch (specOf(state, id)?.kind) {
     case 'double': mult *= BALANCE.specDoubleMultiplier; break;
     case 'rushSurge':
-      if (state.timeSec < state.rushUntilSec) mult *= BALANCE.specRushSurgeMultiplier;
+      if (!calm && state.timeSec < state.rushUntilSec) mult *= BALANCE.specRushSurgeMultiplier;
       break;
     case 'pawSurge':
-      if (state.timeSec < state.goldenPawUntilSec) mult *= BALANCE.specPawSurgeMultiplier;
+      if (!calm && state.timeSec < state.goldenPawUntilSec) mult *= BALANCE.specPawSurgeMultiplier;
       break;
     case 'offlineCalm': mult *= BALANCE.specOfflineOnlineMultiplier; break;
     case 'managerSynergy': {
@@ -513,7 +570,7 @@ export function stationRawOutput(state: GameState, id: StationId): number {
     default: break; // clickFeed / critLink / vipLink / manualMaster pay via actions
   }
   if (st.manager) {
-    mult *= 1 + 0.2 * talentCount(state, 'catTraining');
+    mult *= 1 + 0.26 * talentCount(state, 'catTraining');
     mult *= 1 + 0.08 * talentCount(state, 'nightShift');
   }
   return st.owned * def.baseOutput * mult;
@@ -524,27 +581,35 @@ export function potentialCps(state: GameState): number {
   return STATIONS.reduce((sum, s) => sum + stationRawOutput(state, s.id), 0);
 }
 
-/** Raw automated output: managed stations in full, plus the Self-Service
- *  talent's fraction of unmanaged stations. `offline` adds Calm Shift. */
-function autoRawOutput(state: GameState, offline = false): number {
+/** Fraction of an unmanaged station that earns on its own: Self-Service
+ *  talent stacks, or the Quick Paws early path, whichever is larger. */
+export function unmanagedFraction(state: GameState): number {
   const selfService = Math.min(0.6, 0.15 * talentCount(state, 'selfService'));
+  const quick = earlyPath(state) === 'quickPaws' ? BALANCE.earlyQuickSelfServe : 0;
+  return Math.max(selfService, quick);
+}
+
+/** Raw automated output: managed stations in full, plus the unmanaged
+ *  fraction of the rest. `offline` adds Calm Shift. */
+function autoRawOutput(state: GameState, offline = false): number {
+  const unmanaged = unmanagedFraction(state);
   return STATIONS.reduce((sum, s) => {
     const raw = stationRawOutput(state, s.id)
       * (offline && hasSpecKind(state, s.id, 'offlineCalm')
         ? BALANCE.specOfflineExtraMultiplier : 1);
-    return sum + raw * (state.stations[s.id].manager ? 1 : selfService);
+    return sum + raw * (state.stations[s.id].manager ? 1 : unmanaged);
   }, 0);
 }
 
-/** Effective automated coins/sec (excl. Rush Hour; incl. Self-Service). */
-export function autoCps(state: GameState, includeAd = true): number {
-  const mult = prestigeMultiplier(state) * globalMultiplier(state)
-    * (includeAd ? adMultiplier(state) : 1) * frenzyMultiplier(state);
-  return autoRawOutput(state) * mult;
+export function managerCount(state: GameState): number {
+  return STATIONS.filter((s) => state.stations[s.id].manager).length;
 }
 
-/** Effective value of one main "serve guest" click right now. */
-export function clickValue(state: GameState): number {
+/** Tap value before Rush / Golden Paw event multipliers. Manager guest
+ *  service pays this per auto-served guest (same pool as tapping). */
+export function clickValueBase(
+  state: GameState, includeAd = true, calm = false, includeFrenzy = true,
+): number {
   let flat = BALANCE.clickBase;
   let cpsPct = 0;
   for (const id of state.upgrades) {
@@ -554,11 +619,69 @@ export function clickValue(state: GameState): number {
       cpsPct += def.clickCpsPct ?? 0;
     }
   }
-  const raw = flat + potentialCps(state) * cpsPct;
+  const potential = calm
+    ? STATIONS.reduce((sum, s) => sum + stationRawOutput(state, s.id, true), 0)
+    : potentialCps(state);
+  const raw = flat + potential * cpsPct;
+  return raw * prestigeMultiplier(state) * globalMultiplier(state)
+    * (includeAd ? adMultiplier(state) : 1)
+    * (includeFrenzy ? frenzyMultiplier(state) : 1);
+}
+
+/** Coins/sec from managers auto-serving the guest queue (excl. Rush, which
+ *  tick applies on top; 0 until the first manager is hired). */
+export function guestServiceCps(state: GameState, includeAd = true): number {
+  if (!managerCount(state)) return 0;
+  // Calm raw: surge specs must not inflate guest pay during their own event.
+  const managedRaw = STATIONS.reduce((sum, s) => sum
+    + (state.stations[s.id].manager ? stationRawOutput(state, s.id, true) : 0), 0);
+  const share = BALANCE.managerGuestShare
+    / (1 + managedRaw / BALANCE.managerGuestFadeRaw);
+  return managedRaw * share
+    * prestigeMultiplier(state) * globalMultiplier(state)
+    * (includeAd ? adMultiplier(state) : 1)
+    * (earlyPath(state) === 'quickPaws' ? BALANCE.earlyQuickGuestMultiplier : 1);
+}
+
+/** Automated coins/sec as actually paid right now: station output gets the
+ *  Rush multiplier, guest service does not (managers serve at their pace;
+ *  Rush is a tapping/station frenzy). Top counter + cards use this. */
+export function effectiveAutoCps(state: GameState): number {
+  const guest = guestServiceCps(state);
+  return (autoCps(state) - guest) * rushMultiplier(state) + guest;
+}
+
+/** Effective automated coins/sec (excl. Rush Hour; incl. guest service). */
+export function autoCps(state: GameState, includeAd = true): number {
+  const mult = prestigeMultiplier(state) * globalMultiplier(state)
+    * (includeAd ? adMultiplier(state) : 1) * frenzyMultiplier(state);
+  return autoRawOutput(state) * mult + guestServiceCps(state, includeAd);
+}
+
+/** One station's effective automated coins/sec as paid right now: its own
+ *  output (full if managed, unmanaged fraction otherwise, Rush applied)
+ *  plus its share of the guest-service pool (split across managed stations
+ *  by calm raw output, no Rush). Sum over stations === effectiveAutoCps,
+ *  so shop cards and the top rate always agree. Unmanaged stations with
+ *  no self-serve fraction return exactly 0. */
+export function stationAutoCps(state: GameState, id: StationId): number {
+  const mult = prestigeMultiplier(state) * globalMultiplier(state)
+    * adMultiplier(state) * frenzyMultiplier(state) * rushMultiplier(state);
+  const st = state.stations[id];
+  const own = stationRawOutput(state, id) * (st.manager ? 1 : unmanagedFraction(state)) * mult;
+  if (!st.manager) return own;
+  const managedRaw = STATIONS.reduce((sum, s) => sum
+    + (state.stations[s.id].manager ? stationRawOutput(state, s.id, true) : 0), 0);
+  const share = managedRaw > 0 ? stationRawOutput(state, id, true) / managedRaw : 0;
+  return own + guestServiceCps(state) * share;
+}
+
+/** Effective value of one main "serve guest" click right now. */
+export function clickValue(state: GameState): number {
   const paw = state.timeSec < state.goldenPawUntilSec
     ? (hasUpgrade(state, 'goldenPawPlus') ? 15 : BALANCE.goldenPawMultiplier)
     : 1;
-  return raw * baseMultiplier(state) * paw * rushMultiplier(state);
+  return clickValueBase(state) * paw * rushMultiplier(state);
 }
 
 /** Effective payout for manually serving one station right now.
@@ -600,6 +723,17 @@ export function buyManager(state: GameState, id: StationId): BuyResult {
 }
 
 export function buyUpgrade(state: GameState, upgradeId: string): BuyResult {
+  // Early-path switch: pay the dynamic cost, flip the path, no upgrade kept.
+  if (upgradeId === 'switchGoldenClaw' || upgradeId === 'switchQuickPaws') {
+    const target: EarlyPathId = upgradeId === 'switchGoldenClaw' ? 'goldenClaw' : 'quickPaws';
+    if (!earlyPath(state)) return { ok: false, cost: 0, reason: 'locked' };
+    if (earlyPath(state) === target) return { ok: false, cost: 0, reason: 'alreadyOwned' };
+    const cost = earlyPathSwitchCost(state);
+    if (state.coins < cost) return { ok: false, cost, reason: 'insufficient' };
+    state.coins -= cost;
+    setEarlyPath(state, target);
+    return { ok: true, cost };
+  }
   const def = UPGRADE_BY_ID[upgradeId];
   if (!def) return { ok: false, cost: 0, reason: 'unknown' };
   if (hasUpgrade(state, upgradeId)) return { ok: false, cost: def.cost, reason: 'alreadyOwned' };
@@ -624,6 +758,7 @@ export function cheapestNextPurchase(state: GameState): number {
     }
   }
   for (const u of UPGRADES) {
+    if (u.id.startsWith('switch')) continue; // path switch is not progression
     if (hasUpgrade(state, u.id)) continue;
     if (u.stationId && u.requiresOwned !== undefined
         && state.stations[u.stationId].owned < u.requiresOwned) continue;
@@ -668,10 +803,12 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
     const critChance = Math.min(0.5,
       BALANCE.clickCritChance + 0.04 * talentCount(state, 'heavyPaws'));
     const crit = hit && rng() < critChance;
+    const critMult = BALANCE.clickCritMultiplier
+      * (earlyPath(state) === 'goldenClaw' ? BALANCE.earlyGoldenCritMultiplier : 1);
     const value = clickValue(state);
     let amount = value * comboMult
       * (hit ? 1 : TAP_RULES.missFactor)
-      * (crit ? BALANCE.clickCritMultiplier : 1);
+      * (crit ? critMult : 1);
     if (golden) {
       // Golden pays x10 of the un-rushed tap value: stacking x10 on Rush x3/x4
       // made the event route run away from click/auto (balance bot).
@@ -698,7 +835,7 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
           * baseMultiplier(state) * rushMultiplier(state);
       }
     }
-    const gained = earn(state, amount);
+    const gained = earn(state, Math.max(1, amount)); // a tap never pays +0
     state.totalClicks += 1;
     return { gained, kind: 'serve', blocked: false, crit, combo };
   }
@@ -824,7 +961,7 @@ export function tick(
     const st = state.stations[s.id];
     if (st.manualCooldownSec > 0) st.manualCooldownSec = Math.max(0, st.manualCooldownSec - dtSec);
   }
-  const autoEarned = earn(state, autoCps(state) * rushMultiplier(state) * dtSec);
+  const autoEarned = earn(state, effectiveAutoCps(state) * dtSec);
   let event: EventId | undefined;
   let eventCoins = 0;
   if (state.timeSec >= state.nextEventAtSec) {
@@ -863,6 +1000,7 @@ export function prestige(state: GameState, rng: () => number = Math.random): Pre
   state.stations = emptyStations();
   state.upgrades = [];
   state.specializations = {};
+  setEarlyPath(state, null); // re-pick the early path free each run
   state.tapCombo = 0;
   state.tapFrenzy = 0;
   state.rushUntilSec = 0;
@@ -906,8 +1044,8 @@ export function offlineEarnings(
   const rate = Math.min(1.5, baseRate + 0.25 * nightShift);
   // Offline raw includes Calm Shift x4 and Self-Service, excludes ad/frenzy/rush.
   const coins = earn(state,
-    autoRawOutput(state, true) * prestigeMultiplier(state) * globalMultiplier(state)
-    * rate * creditedSec);
+    (autoRawOutput(state, true) * prestigeMultiplier(state) * globalMultiplier(state)
+      + guestServiceCps(state, false)) * rate * creditedSec);
   state.lastSeenEpochMs = nowEpochMs;
   checkAchievements(state);
   checkStory(state);

@@ -28,6 +28,13 @@ export function fmt(n: number): string {
   const s = u === 0 ? String(Math.floor(n)) : n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2);
   return s + units[u];
 }
+/** Rate formatting shared by the top counter and station cards (one
+ * 口径）: sub-10 rates keep one decimal instead of flooring to 0. */
+export function fmtRate(n: number): string {
+  if (!Number.isFinite(n)) return '∞';
+  if (n > 0 && n < 10) return String(Math.round(n * 10) / 10);
+  return fmt(n);
+}
 export function fmtTime(sec: number): string {
   if (sec < 60) return `${Math.floor(sec)}s`;
   if (sec < 3600) return `${Math.floor(sec / 60)}m ${Math.floor(sec % 60)}s`;
@@ -46,7 +53,7 @@ interface GoalState {
   frac: number; progress: string; ready: boolean;
   tutorialKey?: string; target: HTMLElement | null;
 }
-const GOAL_IDS = ['tap', 'buyFirst', 'hire', 'second', 'expand', 'prestige', 'done'];
+const GOAL_IDS = ['tap', 'buyFirst', 'grow', 'staff', 'expand', 'prestige', 'done'];
 const TUTORIAL_DONE_KEY = 'cozy-cat-cafe:tutorial-done';
 function loadTutorialDone(): string[] {
   try {
@@ -87,7 +94,9 @@ export class Hud {
   refreshStaticText(): void {
     const t = this.t;
     $('title').textContent = `🐱 ${t('game.title')}`;
-    $('tap-hint').textContent = t('hud.tapHint');
+    // 底部提示与真实目标一致：点排队的顾客（不是点咖啡馆）
+    const hint = t('ui.tapHint');
+    $('tap-hint').textContent = hint === 'ui.tapHint' ? 'Tap the customers in line to earn coins!' : hint;
     $('boost-double').textContent = t('boost.double');
     $('boost-instant').textContent = t('boost.instant');
     document.querySelectorAll<HTMLElement>('.tab').forEach((el) => {
@@ -128,7 +137,7 @@ export class Hud {
   render(v: GameView): void {
     const t = this.t;
     $('coins').textContent = fmt(v.coins);
-    $('rate').textContent = t('hud.perSecond', { n: fmt(v.perSecond) });
+    $('rate').textContent = t('hud.perSecond', { n: fmtRate(v.perSecond) });
     $('stars').textContent = fmt(v.stars);
     const dbl = $('boost-double') as HTMLButtonElement;
     if (v.boostLeftSec > 0) { dbl.disabled = true; dbl.textContent = t('boost.active', { n: fmtTime(v.boostLeftSec) }); }
@@ -170,9 +179,10 @@ export class Hud {
       }
       els.root.classList.toggle('locked', !s.unlocked);
       els.meta.textContent = s.level > 0
-        ? `${t('shop.level', { n: s.level })} · ${t('shop.output', { n: fmt(s.output) })}`
+        ? `${t('shop.level', { n: s.level })} · `
+          + (s.output > 0 ? t('shop.output', { n: fmtRate(s.output) }) : t('shop.needsManager'))
           + (s.specNameKey ? ` · ⭐ ${t(s.specNameKey)}` : s.specPending ? ` · ✨ ${t('spec.ready')}` : '')
-        : t('shop.locked');
+        : t(s.unlocked ? 'shop.notOwned' : 'shop.locked');
       els.buy.textContent = `🪙 ${fmt(s.cost)}`;
       els.buy.disabled = !s.unlocked || v.coins < s.cost;
       if (s.manager) {
@@ -279,8 +289,10 @@ export class Hud {
   }
 
   // ---------- 目标梯子 + 教学气泡 ----------
-  // 梯子 6 级：点柜台 → 买暖牛奶 → 雇第一只猫 → 开第二个站点 → 扩到 4 种 → 声望。
-  // 全部数字实时读 GameView（sim 状态），进度条不写死；完成自动庆祝并顶上下一级。
+  // 梯子 6 级（建议制）：点柜台 → 买第一站 → 扩店或雇猫（任一）→ 雇猫或扩到
+  // 4 种/20 级（任一）→ 扩到 4 种或雇第二只猫 → 声望。目标只给推荐下一步，
+  // 替代路线（先买意式 100 而不是攒 300 雇猫）同样算推进，进度不倒退、
+  // 不和价格表打架。全部数字实时读 GameView，完成自动庆祝并顶上下一级。
   private buildGoalBar(): void {
     if (document.getElementById('goal-bar')) return;
     const style = document.createElement('style');
@@ -373,37 +385,47 @@ export class Hud {
         target: shopTarget(this.stationEls.get(first.id)?.buy, g.ready),
       };
     }
-    // 3 雇第一个店员（已拥有的站点里最便宜的猫）
-    if (!v.stations.some((s) => s.manager)) {
-      const cand = owned.filter((s) => !s.manager)
-        .sort((a, b) => a.managerCost - b.managerCost)[0] ?? first;
-      const g = coinsGoal(cand.managerCost);
+    // 3 扩店或雇猫，任一过关：推荐最便宜的一条（意式 100 < 雇猫 300 时先推意式）
+    const managers = v.stations.filter((s) => s.manager).length;
+    const totalUnits = v.stations.reduce((n, s) => n + s.level, 0);
+    const hireCand = owned.filter((s) => !s.manager)
+      .sort((a, b) => a.managerCost - b.managerCost)[0];
+    if (managers < 1 && owned.length < 2 && nextNew && hireCand) {
+      const cheapest = Math.min(nextNew.cost, hireCand.managerCost);
+      const g = coinsGoal(cheapest);
+      const glowBuy = nextNew.cost <= hireCand.managerCost;
       return {
-        index: 2, id: 'hire',
-        title: t('goal.hire.title', { cost: fmt(cand.managerCost) }),
-        reward: g.ready ? t('goal.ready') : t('goal.hire.reward'),
-        ...g, tutorialKey: 'tutorial.hire',
-        target: shopTarget(this.stationEls.get(cand.id)?.hire, g.ready),
-      };
-    }
-    // 4 开第二个站点
-    if (owned.length < 2 && nextNew) {
-      const g = coinsGoal(nextNew.cost);
-      return {
-        index: 3, id: 'second',
-        title: t('goal.second.title', { station: t(`station.${nextNew.id}.name`), cost: fmt(nextNew.cost) }),
-        reward: g.ready ? t('goal.ready') : t('goal.second.reward'),
+        index: 2, id: 'grow',
+        title: t('goal.grow.title', {
+          station: t(`station.${nextNew.id}.name`), cost: fmt(nextNew.cost),
+          hireCost: fmt(hireCand.managerCost),
+        }),
+        reward: g.ready ? t('goal.ready') : t('goal.grow.reward'),
         ...g, tutorialKey: 'tutorial.buy',
-        target: shopTarget(this.stationEls.get(nextNew.id)?.buy, g.ready),
+        target: shopTarget(
+          glowBuy ? this.stationEls.get(nextNew.id)?.buy : this.stationEls.get(hireCand.id)?.hire,
+          g.ready),
       };
     }
-    // 5 扩到 4 种站点
-    if (owned.length < 4 && nextNew) {
+    // 4 雇第一只猫（翻盘点）；扩到 4 种或堆到 20 级同样过关，进度取三者最高
+    if (managers < 1 && owned.length < 4 && totalUnits < 20 && hireCand) {
+      const g = coinsGoal(hireCand.managerCost);
+      return {
+        index: 3, id: 'staff',
+        title: t('goal.hire.title', { cost: fmt(hireCand.managerCost) }),
+        reward: g.ready ? t('goal.ready') : t('goal.staff.reward'),
+        frac: Math.max(g.frac, owned.length / 4, totalUnits / 20),
+        progress: g.progress, ready: g.ready, tutorialKey: 'tutorial.hire',
+        target: shopTarget(this.stationEls.get(hireCand.id)?.hire, g.ready),
+      };
+    }
+    // 5 扩到 4 种站点；雇到第二只猫同样过关
+    if (owned.length < 4 && managers < 2 && nextNew) {
       const ready = v.coins >= nextNew.cost;
       return {
         index: 4, id: 'expand', title: t('goal.expand.title', { n: 4 }),
         reward: ready ? t('goal.ready') : t('goal.expand.reward'),
-        frac: owned.length / 4,
+        frac: Math.max(owned.length / 4, managers / 2),
         progress: t('goal.progressCount', { cur: owned.length, target: 4 }),
         ready, tutorialKey: ready ? 'tutorial.buy' : undefined,
         target: shopTarget(this.stationEls.get(nextNew.id)?.buy, ready),
@@ -510,6 +532,7 @@ export class Hud {
 
   // ---------- 反馈 ----------
   floater(x: number, y: number, text: string, big = false): void {
+    if (/\+0(?![\d.])/.test(text)) return; // +0 飘字消灭
     const stage = $('stage');
     const el = document.createElement('div');
     el.className = 'floater';
@@ -554,7 +577,15 @@ export class Hud {
     b.classList.add('on');
   }
   bannerCount(text: string): void { $('banner').querySelector('.b-count')!.textContent = text; }
-  setEventTimer(text: string): void { const el = document.getElementById('event-timer'); if (el) el.textContent = text; }
+  setEventTimer(text: string): void {
+    const el = document.getElementById('event-timer');
+    if (!el) return;
+    if (!text) { el.textContent = ''; el.style.display = 'none'; return; }
+    el.style.display = '';
+    // 倒计时给名字：陌生人一看就知道在等什么（🐱 猫咪派对）
+    const time = text.match(/[\d:]+\s*[hms]?(?:\s*\d+\s*[ms])?\s*$/)?.[0]?.trim() ?? text;
+    el.textContent = /[\u4e00-\u9fff]/.test(text) ? `🐱 猫咪派对倒计时 ${time}` : `🐱 Cat Party in ${time}`;
+  }
   hideBanner(): void { $('banner').classList.remove('on'); }
 
   modal(opts: { icon: string; title: string; body: string; primary: string; secondary?: string }): Promise<boolean> {
@@ -569,7 +600,11 @@ export class Hud {
     return new Promise((resolve) => { this.modalResolve = resolve; });
   }
   /** 专精二选一 / 天赋三选一：点卡即选，无取消（选完才能继续）。 */
-  showChoices(opts: { icon: string; title: string; body: string; options: ChoiceOption[] }): Promise<string> {
+  async showChoices(opts: { icon: string; title: string; body: string; options: ChoiceOption[] }): Promise<string> {
+    // 让路：买站后故事弹窗 600ms 后才开，先等它开完/关掉再弹二选一，不叠弹窗
+    await new Promise((r) => setTimeout(r, 750));
+    while (document.querySelector('#modal-overlay.on'))
+      await new Promise((r) => setTimeout(r, 400));
     $('choice-ico').textContent = opts.icon;
     $('choice-title').textContent = opts.title;
     $('choice-body').textContent = opts.body;

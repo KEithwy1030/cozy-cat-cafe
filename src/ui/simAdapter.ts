@@ -30,6 +30,7 @@ export interface GameView {
   boostLeftSec: number; rushLeftSec: number; pawLeftSec: number; nextEventInSec: number;
   prestigeGain: number; stations: StationView[]; upgrades: UpgradeView[]; achievements: AchDefView[];
   pendingSpecs: SpecChoiceView[]; talentOffer: TalentView[]; talents: TalentView[];
+  earlyPath: string | null;
 }
 export interface TickOut {
   event?: string; eventCoins: number; newAchievements: string[]; newStoryChapter: number;
@@ -93,7 +94,7 @@ export class Game {
           id: u.id, cost: u.cost, owned: Boolean(st.upgrades[u.id]),
           nameKey: `upgrade.${u.id}.name`, descKey: `upgrade.${u.id}.desc`, fallbackName: u.id,
         })),
-        achievements: [], pendingSpecs: [], talentOffer: [], talents: [],
+        achievements: [], pendingSpecs: [], talentOffer: [], talents: [], earlyPath: null,
       };
     }
     const stations: StationView[] = STATION_IDS.map((id, i) => {
@@ -105,7 +106,7 @@ export class Game {
         id, level: num(raw.owned), manager: Boolean(raw.manager),
         cost: num(api!.stationCost?.(s, simId), num(def?.baseCost)),
         managerCost: num(def?.managerCost),
-        output: num(api!.stationRawOutput?.(s, simId)),
+        output: num(api!.stationAutoCps?.(s, simId)),
         unlocked: i === 0 || num(raw.owned) > 0 || prev > 0,
         cooldown: num(raw.manualCooldownSec),
         specNameKey: api!.specOf?.(s, simId)?.nameKey,
@@ -113,12 +114,19 @@ export class Game {
       };
     });
     const ownedUp: string[] = Array.isArray(s.upgrades) ? s.upgrades : [];
+    const path: string | null = api!.earlyPath?.(s) ?? null;
     const upgrades: UpgradeView[] = (api.UPGRADES ?? [])
-      .filter((u: AnyState) => ownedUp.includes(u.id)
-        || u.kind !== 'station'
-        || num(s.stations?.[u.stationId]?.owned) >= num(u.requiresOwned))
+      .filter((u: AnyState) => {
+        if (u.id === 'switchGoldenClaw') return path === 'quickPaws';
+        if (u.id === 'switchQuickPaws') return path === 'goldenClaw';
+        return ownedUp.includes(u.id)
+          || u.kind !== 'station'
+          || num(s.stations?.[u.stationId]?.owned) >= num(u.requiresOwned);
+      })
       .map((u: AnyState) => ({
-        id: u.id, cost: num(u.cost), owned: ownedUp.includes(u.id),
+        id: u.id,
+        cost: u.id.startsWith('switch') ? num(api!.earlyPathSwitchCost?.(s)) : num(u.cost),
+        owned: ownedUp.includes(u.id),
         nameKey: u.nameKey, descKey: u.descKey, fallbackName: u.name,
       }))
       .sort((a: UpgradeView, b: UpgradeView) => Number(a.owned) - Number(b.owned) || a.cost - b.cost);
@@ -133,7 +141,7 @@ export class Game {
     });
     return {
       coins: num(s.coins), stars: num(s.stars),
-      perSecond: num(api.autoCps?.(s)) * (s.timeSec < s.rushUntilSec ? 3 : 1),
+      perSecond: num(api.effectiveAutoCps?.(s)),
       totalEarned: num(s.allTimeLifetime), clicks: num(s.totalClicks),
       boostLeftSec: Math.max(0, num(s.adBoostUntilSec) - num(s.timeSec)),
       rushLeftSec: Math.max(0, num(s.rushUntilSec) - num(s.timeSec)),
@@ -141,12 +149,21 @@ export class Game {
       nextEventInSec: Math.max(0, num(s.nextEventAtSec) - num(s.timeSec)),
       prestigeGain: num(api.pendingStars?.(s)),
       stations, upgrades, achievements,
-      pendingSpecs: (api.pendingSpecializations?.(s) ?? []).map((simId: string) => ({
+      earlyPath: path,
+      pendingSpecs: [
+        ...(api!.pendingEarlyPath?.(s) ? [{
+          stationId: 'milk' as StationId,
+          options: (api!.EARLY_PATHS ?? []).map((o: AnyState) => ({
+            id: o.id, nameKey: o.nameKey, descKey: o.descKey, fallbackName: o.name,
+          })),
+        }] : []),
+        ...(api!.pendingSpecializations?.(s) ?? []).map((simId: string) => ({
         stationId: STATION_IDS.find((id) => SIM_ID[id] === simId) ?? 'milk',
-        options: (api!.specsForStation?.(simId) ?? []).map((o: AnyState) => ({
-          id: o.id, nameKey: o.nameKey, descKey: o.descKey, fallbackName: o.name,
+          options: (api!.specsForStation?.(simId) ?? []).map((o: AnyState) => ({
+            id: o.id, nameKey: o.nameKey, descKey: o.descKey, fallbackName: o.name,
+          })),
         })),
-      })),
+      ],
       talentOffer: (Array.isArray(s.pendingTalentOffer) ? s.pendingTalentOffer : [])
         .map((id: string) => talentView(id, 0)).filter(Boolean) as TalentView[],
       talents: Object.entries(s.talents ?? {})
@@ -170,13 +187,17 @@ export class Game {
       const r = api.click(this.state);
       this.lastClickCrit = Boolean(r?.crit);
       this.lastClickCombo = Boolean(r?.combo);
-      return num(r?.gained);
+      const g = num(r?.gained);
+      return g > 0 ? Math.max(1, g) : 0;
     } catch { this.lastClickCrit = false; this.lastClickCombo = false; return 0; }
   }
   chooseSpec(id: StationId, specId: string): boolean {
     if (!api) return false;
-    try { return Boolean(api.chooseSpecialization(this.state, SIM_ID[id], specId)?.ok); }
-    catch { return false; }
+    try {
+      if (specId === 'goldenClaw' || specId === 'quickPaws')
+        return Boolean(api.chooseEarlyPath(this.state, specId)?.ok);
+      return Boolean(api.chooseSpecialization(this.state, SIM_ID[id], specId)?.ok);
+    } catch { return false; }
   }
   chooseTalent(talentId: string): boolean {
     if (!api) return false;
@@ -188,7 +209,8 @@ export class Game {
     if (!api) return 0;
     try {
       const r = api.click(this.state, SIM_ID[id]);
-      return r?.blocked ? 0 : num(r?.gained);
+      const g = r?.blocked ? 0 : num(r?.gained);
+      return g > 0 ? Math.max(1, g) : 0;
     } catch { return 0; }
   }
   tick(dt: number): TickOut {
