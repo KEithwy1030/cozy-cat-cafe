@@ -18,19 +18,27 @@ export interface StationView {
   id: StationId; level: number; manager: boolean;
   cost: number; managerCost: number; output: number; unlocked: boolean; cooldown: number;
   specNameKey?: string; specPending: boolean;
+  /** 手动服务一次的收益（图标提示/冷却反馈用）。 */
+  serveGain: number;
 }
 export interface ChoiceView { id: string; nameKey: string; descKey: string; fallbackName: string }
-export interface SpecChoiceView { stationId: StationId; options: ChoiceView[] }
+export interface SpecChoiceView { stationId: StationId; kind: 'path' | 'spec'; options: ChoiceView[] }
 export interface TalentView extends ChoiceView { route: string; count: number }
-export interface UpgradeView { id: string; cost: number; owned: boolean; nameKey: string; descKey: string; fallbackName: string }
-export interface AchDefView { id: string; nameKey: string; descKey: string; fallbackName: string; progress: number; done: boolean }
+export interface UpgradeView {
+  id: string; cost: number; owned: boolean; nameKey: string; descKey: string; fallbackName: string;
+  kind: string; locked: boolean; requiresOwned?: number; stationId?: StationId;
+}
+export interface AchDefView {
+  id: string; nameKey: string; descKey: string; fallbackName: string;
+  progress: number; done: boolean; cur: number; target: number;
+}
 export interface StoryView { index: number; titleKey: string; text: Record<string, string> }
 export interface GameView {
   coins: number; stars: number; perSecond: number; totalEarned: number; clicks: number;
   boostLeftSec: number; rushLeftSec: number; pawLeftSec: number; nextEventInSec: number;
   prestigeGain: number; stations: StationView[]; upgrades: UpgradeView[]; achievements: AchDefView[];
   pendingSpecs: SpecChoiceView[]; talentOffer: TalentView[]; talents: TalentView[];
-  earlyPath: string | null;
+  earlyPath: string | null; specsChosen: number;
 }
 export interface TickOut {
   event?: string; eventCoins: number; newAchievements: string[]; newStoryChapter: number;
@@ -59,13 +67,15 @@ function talentView(id: string, count: number): TalentView | null {
 
 export class Game {
   state: AnyState;
+  /** 存档存在但读不出来（坏 JSON/版本不支持）：UI 给玩家一句提示。 */
+  loadError = false;
   constructor(saved?: unknown) {
     if (api) {
       try {
         if (typeof saved === 'string' && saved) this.state = api.deserialize(saved);
         else if (saved && typeof saved === 'object') this.state = api.migrateSave(saved);
         else this.state = api.createState();
-      } catch { this.state = api.createState(); }
+      } catch { this.state = api.createState(); this.loadError = Boolean(saved); }
     } else {
       this.state = stub.createState() as unknown as AnyState;
       if (saved && typeof saved === 'object') Object.assign(this.state, saved);
@@ -81,7 +91,7 @@ export class Game {
         cost: stub.stationCost(st, id), managerCost: stub.managerCost(id),
         output: stub.stationOutput(st, id),
         unlocked: i === 0 || st.stations[id].level > 0 || st.stations[STATION_IDS[i - 1]].level > 0,
-        cooldown: 0, specPending: false,
+        cooldown: 0, specPending: false, serveGain: 0,
       }));
       return {
         coins: st.coins, stars: st.stars, perSecond: stub.perSecond(st),
@@ -93,8 +103,10 @@ export class Game {
         upgrades: stub.STUB_UPGRADES.map((u) => ({
           id: u.id, cost: u.cost, owned: Boolean(st.upgrades[u.id]),
           nameKey: `upgrade.${u.id}.name`, descKey: `upgrade.${u.id}.desc`, fallbackName: u.id,
+          kind: 'global', locked: false,
         })),
         achievements: [], pendingSpecs: [], talentOffer: [], talents: [], earlyPath: null,
+        specsChosen: 0,
       };
     }
     const stations: StationView[] = STATION_IDS.map((id, i) => {
@@ -109,6 +121,7 @@ export class Game {
         output: num(api!.stationAutoCps?.(s, simId)),
         unlocked: i === 0 || num(raw.owned) > 0 || prev > 0,
         cooldown: num(raw.manualCooldownSec),
+        serveGain: num(api!.manualPayout?.(s, simId)),
         specNameKey: api!.specOf?.(s, simId)?.nameKey,
         specPending: num(raw.owned) >= 25 && !s.specializations?.[simId],
       };
@@ -119,15 +132,19 @@ export class Game {
       .filter((u: AnyState) => {
         if (u.id === 'switchGoldenClaw') return path === 'quickPaws';
         if (u.id === 'switchQuickPaws') return path === 'goldenClaw';
-        return ownedUp.includes(u.id)
-          || u.kind !== 'station'
-          || num(s.stations?.[u.stationId]?.owned) >= num(u.requiresOwned);
+        return true; // 未达标的站点升级也显示（折叠区标注解锁条件）
       })
       .map((u: AnyState) => ({
         id: u.id,
         cost: u.id.startsWith('switch') ? num(api!.earlyPathSwitchCost?.(s)) : num(u.cost),
         owned: ownedUp.includes(u.id),
         nameKey: u.nameKey, descKey: u.descKey, fallbackName: u.name,
+        kind: String(u.kind ?? ''),
+        locked: Boolean(u.stationId && u.requiresOwned !== undefined
+          && num(s.stations?.[u.stationId]?.owned) < num(u.requiresOwned)),
+        requiresOwned: u.requiresOwned !== undefined ? num(u.requiresOwned) : undefined,
+        stationId: u.stationId
+          ? STATION_IDS.find((id) => SIM_ID[id] === u.stationId) : undefined,
       }))
       .sort((a: UpgradeView, b: UpgradeView) => Number(a.owned) - Number(b.owned) || a.cost - b.cost);
     const unlockedAch: string[] = Array.isArray(s.achievements) ? s.achievements : [];
@@ -137,6 +154,7 @@ export class Game {
         id: a.id, nameKey: a.nameKey, descKey: a.descKey, fallbackName: a.name,
         progress: Math.min(1, cur / Math.max(1, num(a.threshold, 1))),
         done: unlockedAch.includes(a.id) || cur >= num(a.threshold),
+        cur: Math.min(cur, num(a.threshold)), target: num(a.threshold),
       };
     });
     return {
@@ -150,15 +168,16 @@ export class Game {
       prestigeGain: num(api.pendingStars?.(s)),
       stations, upgrades, achievements,
       earlyPath: path,
+      specsChosen: Object.keys(s.specializations ?? {}).length,
       pendingSpecs: [
         ...(api!.pendingEarlyPath?.(s) ? [{
-          stationId: 'milk' as StationId,
+          stationId: 'milk' as StationId, kind: 'path' as const,
           options: (api!.EARLY_PATHS ?? []).map((o: AnyState) => ({
             id: o.id, nameKey: o.nameKey, descKey: o.descKey, fallbackName: o.name,
           })),
         }] : []),
         ...(api!.pendingSpecializations?.(s) ?? []).map((simId: string) => ({
-        stationId: STATION_IDS.find((id) => SIM_ID[id] === simId) ?? 'milk',
+        stationId: STATION_IDS.find((id) => SIM_ID[id] === simId) ?? 'milk', kind: 'spec' as const,
           options: (api!.specsForStation?.(simId) ?? []).map((o: AnyState) => ({
             id: o.id, nameKey: o.nameKey, descKey: o.descKey, fallbackName: o.name,
           })),
@@ -204,14 +223,20 @@ export class Game {
     try { return Boolean(api.chooseTalent(this.state, talentId)?.ok); }
     catch { return false; }
   }
-  /** 手动服务某站点（未雇店员时点图标），返回收益，冷却中为 0。 */
-  serve(id: StationId): number {
-    if (!api) return 0;
+  /** 手动服务某站点（未雇店员时点图标）：收益 + 被挡原因（toast 解释用）。 */
+  serve(id: StationId): { gain: number; reason?: 'noStation' | 'managed' | 'cooldown'; cooldownSec: number } {
+    if (!api) return { gain: 0, cooldownSec: 0 };
     try {
+      const st = this.state.stations?.[SIM_ID[id]] ?? {};
       const r = api.click(this.state, SIM_ID[id]);
-      const g = r?.blocked ? 0 : num(r?.gained);
-      return g > 0 ? Math.max(1, g) : 0;
-    } catch { return 0; }
+      if (r?.blocked) {
+        const reason = num(st.owned) === 0 ? 'noStation'
+          : num(st.manualCooldownSec) > 0 ? 'cooldown' : 'managed';
+        return { gain: 0, reason, cooldownSec: num(st.manualCooldownSec) };
+      }
+      const g = num(r?.gained);
+      return { gain: g > 0 ? Math.max(1, g) : 0, cooldownSec: num(st.manualCooldownSec) };
+    } catch { return { gain: 0, cooldownSec: 0 }; }
   }
   tick(dt: number): TickOut {
     if (!api) { stub.tick(this.state as unknown as stub.StubState, dt); return { eventCoins: 0, newAchievements: [], newStoryChapter: -1 }; }
@@ -243,6 +268,41 @@ export class Game {
   offline(seconds: number): number {
     if (!api) return stub.offlineEarnings(this.state as unknown as stub.StubState, seconds);
     try { return num(api.offlineEarnings(this.state, seconds)?.coins); } catch { return 0; }
+  }
+  /** 离线报价（不入账）：弹窗文案与到账对账用。 */
+  offlineQuote(seconds: number): { coins: number; creditedSec: number; rate: number } {
+    if (!api) return { coins: 0, creditedSec: 0, rate: 0 };
+    try {
+      const q = api.offlineQuote(this.state, seconds);
+      return { coins: num(q?.coins), creditedSec: num(q?.creditedSec), rate: num(q?.rate) };
+    } catch { return { coins: 0, creditedSec: 0, rate: 0 }; }
+  }
+  grantCoins(amount: number): number {
+    if (!api) return 0;
+    try { return num(api.grantCoins(this.state, amount)); } catch { return 0; }
+  }
+  /** 双开页签同步：采用另一页签写出的存档状态（已判定为较新进度）。 */
+  applyExternalState(saved: unknown): boolean {
+    if (!api) return false;
+    try {
+      this.state = typeof saved === 'string'
+        ? api.deserialize(saved) : api.migrateSave(saved);
+      return true;
+    } catch { return false; }
+  }
+  /** 进度元组（双开合并取较新，字典序比较）：声望/星星/累计收入优先，
+   *  其次拥有量（买东西金币变少但拥有量变多，不算回滚），最后金币/点按。 */
+  progressTuple(): number[] {
+    const s = this.state;
+    const stations = Object.values(s.stations ?? {}) as AnyState[];
+    const units = stations.reduce((n, st) => n + num(st?.owned), 0);
+    const managers = stations.filter((st) => st?.manager).length;
+    const talents = Object.values(s.talents ?? {}).reduce((n: number, v) => n + num(v), 0);
+    const ownedScore = units * 100 + (Array.isArray(s.upgrades) ? s.upgrades.length : 0) * 50
+      + managers * 25 + Object.keys(s.specializations ?? {}).length * 10 + talents * 10
+      + (s.earlyPath ? 5 : 0);
+    return [num(s.prestigeCount), num(s.stars), num(s.allTimeLifetime),
+      ownedScore, num(s.coins), num(s.totalClicks)];
   }
   /** double=adDouble4h（2×/4h），instant=adInstant2h（2h 自动收益），rush 仅 stub。 */
   boost(kind: 'double' | 'instant' | 'rush'): number {

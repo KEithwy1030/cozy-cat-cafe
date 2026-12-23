@@ -77,6 +77,10 @@ try {
 let flushing = false;
 let flushTimer = 0;
 let retryDelayMs = 8000;
+// 静默失败：单次会话最多重试 3 轮，之后留队等下次打开/恢复联网，
+// 不刷 console error、不无限重试打扰玩家与网络。
+let failedFlushes = 0;
+const MAX_FAILED_FLUSHES = 3;
 let hooksInstalled = false;
 
 function persist(): void {
@@ -98,7 +102,7 @@ function installHooks(): void {
     if (document.hidden) void flushTelemetry();
   });
   window.addEventListener('pagehide', () => void flushTelemetry());
-  window.addEventListener('online', () => { retryDelayMs = 8000; void flushTelemetry(); });
+  window.addEventListener('online', () => { retryDelayMs = 8000; failedFlushes = 0; void flushTelemetry(); });
   if (queue.length > 0) scheduleFlush(1500); // 上次离线留队的补发
 }
 
@@ -119,6 +123,8 @@ export function pendingTelemetryCount(): number {
 /** 逐条发送（site_requests 一行一事件）；任一条失败停下留队，退避重试。 */
 export async function flushTelemetry(): Promise<number> {
   if (flushing || queue.length === 0) return 0;
+  if (failedFlushes >= MAX_FAILED_FLUSHES) return 0; // 本会话已静默放弃，队列保留
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return 0;
   flushing = true;
   let sent = 0;
   try {
@@ -147,15 +153,21 @@ export async function flushTelemetry(): Promise<number> {
       queue.shift();
       sent++;
     }
-    if (sent > 0) { persist(); retryDelayMs = 8000; }
+    if (sent > 0) { persist(); retryDelayMs = 8000; failedFlushes = 0; }
     if (queue.length > 0) {
+      failedFlushes += 1;
+      if (failedFlushes < MAX_FAILED_FLUSHES) {
+        scheduleFlush(retryDelayMs);
+        retryDelayMs = Math.min(retryDelayMs * 2, 5 * 60 * 1000);
+      }
+    }
+  } catch {
+    /* 离线/被拦截：队列已持久化，静默退避，有限重试 / 下次打开补发 */
+    failedFlushes += 1;
+    if (failedFlushes < MAX_FAILED_FLUSHES) {
       scheduleFlush(retryDelayMs);
       retryDelayMs = Math.min(retryDelayMs * 2, 5 * 60 * 1000);
     }
-  } catch {
-    /* 离线：队列已持久化，退避后重试 / 下次打开补发 */
-    scheduleFlush(retryDelayMs);
-    retryDelayMs = Math.min(retryDelayMs * 2, 5 * 60 * 1000);
   } finally {
     flushing = false;
   }

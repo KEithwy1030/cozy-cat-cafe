@@ -6,7 +6,8 @@ export type FxEvent =
   | { type: 'rush'; on: boolean }
   | { type: 'prestige' }
   | { type: 'milestone' }
-  | { type: 'sync'; owned: string[]; managers: string[] };
+  | { type: 'sync'; owned: string[]; managers: string[] }
+  | { type: 'lang' };
 
 type Handler = (e: FxEvent) => void;
 const handlers = new Set<Handler>();

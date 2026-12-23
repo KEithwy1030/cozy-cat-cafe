@@ -23,7 +23,7 @@ import type {
   UpgradeDef,
 } from './types.ts';
 // ---------- 点按目标规则（场景判定 + 经济结算共用） ----------
-// 点中排队顾客 = 全额；点柜台/猫/空处 = 零收益（不再给 +1 假反馈）且断 combo，
+// 点中排队顾客 = 全额；点柜台/猫/空处 = 零收益（不再给 +1 假反馈）、不扣 combo，
 // 场景用箭头指回顾客引导点对目标，口径一致不误导。
 // 金色顾客：第 10 位首现，之后每 25 位一位，x10。Combo 连点攒链 +0.8%/链（封顶
 // +32%），停手 tick 衰减；链跨 25 触发 8 秒 mini Rush（x3），首店员前有小高潮。
@@ -572,10 +572,50 @@ export function migrateSave(raw: unknown, nowEpochMs: number = Date.now()): Game
     case 1:
     case undefined: {
       const base = createState(nowEpochMs);
-      const merged: GameState = { ...base, ...data, schemaVersion: 1 };
-      merged.stations = { ...emptyStations(), ...(data.stations ?? {}) };
-      merged.upgrades = Array.isArray(data.upgrades) ? data.upgrades : [];
-      merged.achievements = Array.isArray(data.achievements) ? data.achievements : [];
+      const merged: GameState = { ...base, schemaVersion: 1 };
+      // 损坏存档清洗：负数/NaN/Infinity/小数计数一律钳回合法域，
+      // 未知 id 丢弃，坏字段用默认值，绝不让坏存档把 sim 带崩或刷钱。
+      const cleanNum = (v: unknown, d = 0): number =>
+        (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
+      const cleanInt = (v: unknown, d = 0): number => Math.floor(cleanNum(v, d));
+      merged.coins = cleanNum(data.coins);
+      merged.runLifetime = cleanNum(data.runLifetime);
+      merged.allTimeLifetime = Math.max(merged.runLifetime, cleanNum(data.allTimeLifetime));
+      merged.stars = cleanInt(data.stars);
+      merged.prestigeCount = cleanInt(data.prestigeCount);
+      merged.storyChapter = Math.min(STORY_CHAPTERS.length - 1, cleanInt(data.storyChapter));
+      merged.totalClicks = cleanInt(data.totalClicks);
+      merged.eventsSeen = cleanInt(data.eventsSeen);
+      merged.timeSec = cleanNum(data.timeSec);
+      merged.nextEventAtSec = cleanNum(data.nextEventAtSec, base.nextEventAtSec);
+      merged.rushUntilSec = cleanNum(data.rushUntilSec);
+      merged.goldenPawUntilSec = cleanNum(data.goldenPawUntilSec);
+      merged.adBoostUntilSec = cleanNum(data.adBoostUntilSec);
+      merged.luckyNapUntilEpochMs = cleanNum(data.luckyNapUntilEpochMs);
+      merged.lastSeenEpochMs = cleanNum(data.lastSeenEpochMs, nowEpochMs);
+      merged.createdAtEpochMs = cleanNum(data.createdAtEpochMs, nowEpochMs);
+      (merged as unknown as { serveCount?: number }).serveCount =
+        cleanInt((data as { serveCount?: unknown }).serveCount);
+      merged.stations = emptyStations();
+      if (data.stations && typeof data.stations === 'object') {
+        for (const def of STATIONS) {
+          const raw = (data.stations as Record<string, unknown>)[def.id] as
+            Partial<StationState> | undefined;
+          if (!raw || typeof raw !== 'object') continue;
+          const owned = cleanInt(raw.owned);
+          merged.stations[def.id] = {
+            owned,
+            manager: owned > 0 && raw.manager === true, // 没开站不许有店长
+            manualCooldownSec: Math.min(BALANCE.manualCooldownSec, cleanNum(raw.manualCooldownSec)),
+          };
+        }
+      }
+      merged.upgrades = Array.isArray(data.upgrades)
+        ? [...new Set(data.upgrades.filter((id) => UPGRADE_BY_ID[id] && !id.startsWith('switch')))]
+        : [];
+      merged.achievements = Array.isArray(data.achievements)
+        ? [...new Set(data.achievements.filter((id) => ACHIEVEMENTS.some((a) => a.id === id)))]
+        : [];
       // Build-choice fields (added after v1 shipped): old saves get defaults,
       // unknown ids are dropped so a stale save can never wedge the sim.
       merged.specializations = {};
@@ -593,8 +633,8 @@ export function migrateSave(raw: unknown, nowEpochMs: number = Date.now()): Game
       }
       merged.pendingTalentOffer = Array.isArray(data.pendingTalentOffer)
         ? data.pendingTalentOffer.filter((id) => TALENT_BY_ID[id]) : [];
-      merged.tapCombo = typeof data.tapCombo === 'number' ? data.tapCombo : 0;
-      merged.tapFrenzy = typeof data.tapFrenzy === 'number' ? data.tapFrenzy : 0;
+      merged.tapCombo = Math.min(TAP_RULES.comboCapChain * 4, cleanNum(data.tapCombo));
+      merged.tapFrenzy = Math.min(60, cleanNum(data.tapFrenzy));
       const ep = (data as { earlyPath?: unknown }).earlyPath;
       setEarlyPath(merged, ep === 'goldenClaw' || ep === 'quickPaws' ? ep : null);
       // Tension fields (big order / party): keep sane numbers, drop the rest
@@ -604,8 +644,11 @@ export function migrateSave(raw: unknown, nowEpochMs: number = Date.now()): Game
       tx.bigOrder = rawOrder && typeof rawOrder === 'object'
         && [rawOrder.target, rawOrder.progress, rawOrder.bounty, rawOrder.endsAtSec]
           .every((v) => typeof v === 'number' && Number.isFinite(v))
-        ? { seq: rawOrder.seq ?? 0, target: rawOrder.target, progress: rawOrder.progress,
-            bounty: rawOrder.bounty, endsAtSec: rawOrder.endsAtSec }
+        ? { seq: Math.max(0, Math.floor(rawOrder.seq ?? 0)),
+            target: Math.max(1, Math.floor(rawOrder.target)),
+            progress: Math.max(0, rawOrder.progress),
+            bounty: Math.max(0, rawOrder.bounty),
+            endsAtSec: Math.max(0, rawOrder.endsAtSec) }
         : null;
       const rawNext = (data as TensionExtra).nextBigOrderAtSec;
       tx.nextBigOrderAtSec = typeof rawNext === 'number' && Number.isFinite(rawNext) ? rawNext : null;
@@ -882,7 +925,7 @@ export function clickValue(state: GameState): number {
 }
 
 /** Effective payout for manually serving one station right now.
- *  Hand-Poured specialization pays x5 and works even with a manager. */
+ *  Hand-Poured specialization pays x4.5 and works even with a manager. */
 export function manualPayout(state: GameState, id: StationId): number {
   const specMult = hasSpecKind(state, id, 'manualMaster')
     ? BALANCE.specManualMasterMultiplier : 1;
@@ -991,7 +1034,8 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
     if (!hit) {
       // miss 不计 totalClicks：目标 1/6 以 clicks 判定，点空不推进目标、
       // 不弹目标完成（金币 0 时尤其）；成就 clicks 同样只数真服务。
-      state.tapCombo = Math.max(0, state.tapCombo - 2);
+      // 点非目标（VIP/店长/环境猫/空处）不扣 combo：判定与视觉一致，
+      // 只有排队顾客带脉冲圈，点错只给引导反馈、不惩罚。
       publishBoard(state);
       return { gained: 0, kind: 'serve', blocked: false, crit: false, combo: false };
     }
@@ -1093,7 +1137,7 @@ function fireEvent(state: GameState, rng: () => number, nowEpochMs: number): { e
         * baseMultiplier(state)
         * (hasUpgrade(state, 'vipMagnet') ? 2 : 1)
         * (1 + 1.4 * talentCount(state, 'vipFeast'));
-      // VIP Slice specialization: the VIP also buys 380s of that station.
+      // VIP Slice specialization: the VIP also buys 520s of that station.
       for (const st of STATIONS) {
         if (hasSpecKind(state, st.id, 'vipLink')) {
           tip += stationRawOutput(state, st.id) * BALANCE.specVipLinkSec * baseMultiplier(state);
@@ -1289,7 +1333,9 @@ export function prestige(state: GameState, rng: () => number = Math.random): Pre
  * Lucky Nap charge is active), capped at 8 hours. Rush/ad multipliers are
  * excluded — they do not run while the player is away.
  */
-export function offlineEarnings(
+/** 离线报价：只算不入账。UI 弹窗先报价，玩家点「收下」入账一份、
+ *  点「翻倍」入账两份（总 2 倍），文案与到账严格一致。 */
+export function offlineQuote(
   state: GameState,
   elapsedSec: number,
   nowEpochMs: number = Date.now(),
@@ -1301,14 +1347,30 @@ export function offlineEarnings(
     ? BALANCE.luckyNapOfflineRate
     : BALANCE.offlineRate;
   const rate = Math.min(1.5, baseRate + 0.25 * nightShift);
-  // Offline raw includes Calm Shift x4 and Self-Service, excludes ad/frenzy/rush.
-  const coins = earn(state,
-    (autoRawOutput(state, true) * prestigeMultiplier(state) * globalMultiplier(state)
-      + guestServiceCps(state, false)) * rate * creditedSec);
+  // Offline raw includes Calm Shift x5 and Self-Service, excludes ad/frenzy/rush.
+  const coins = (autoRawOutput(state, true) * prestigeMultiplier(state) * globalMultiplier(state)
+    + guestServiceCps(state, false)) * rate * creditedSec;
+  return { coins, creditedSec, rate };
+}
+
+export function offlineEarnings(
+  state: GameState,
+  elapsedSec: number,
+  nowEpochMs: number = Date.now(),
+): OfflineResult {
+  const quote = offlineQuote(state, elapsedSec, nowEpochMs);
+  const coins = earn(state, quote.coins);
   state.lastSeenEpochMs = nowEpochMs;
   checkAchievements(state);
   checkStory(state);
-  return { coins, creditedSec, rate };
+  return { coins, creditedSec: quote.creditedSec, rate: quote.rate };
+}
+
+/** 直接入账一笔（离线领取/翻倍结算用），走 earn 统一记 lifetime。 */
+export function grantCoins(state: GameState, amount: number): number {
+  const gained = earn(state, Math.max(0, amount));
+  if (gained > 0) { checkAchievements(state); checkStory(state); }
+  return gained;
 }
 
 /**
@@ -1318,7 +1380,9 @@ export function offlineEarnings(
  */
 export function grantBoost(state: GameState, kind: BoostKind): number {
   if (kind === 'adDouble4h') {
-    state.adBoostUntilSec = Math.max(state.adBoostUntilSec, state.timeSec + BALANCE.adDoubleDurationSec);
+    // 已在 2x 期间重复领取不叠加时长（UI 冷却之外的 sim 兜底）。
+    if (state.timeSec < state.adBoostUntilSec) return 0;
+    state.adBoostUntilSec = state.timeSec + BALANCE.adDoubleDurationSec;
     return 0;
   }
   return earn(state, autoCps(state, false) * BALANCE.adInstantSec);

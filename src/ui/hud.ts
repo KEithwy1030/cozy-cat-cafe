@@ -2,7 +2,7 @@
 // 弹窗（离线/故事/声望确认）、飘字与金币飞向计数器。文案全走 t(key)。
 import { ASSET_PATHS, STATION_VISUAL } from '../assets';
 import type { GameView } from './simAdapter';
-import { adsUnlocked } from './ads';
+import { adsAvailable, adsUnlocked } from './ads';
 
 export type TFn = (key: string, vars?: Record<string, string | number>) => string;
 export interface HudCallbacks {
@@ -22,11 +22,25 @@ export interface HudCallbacks {
 
 export function fmt(n: number): string {
   if (!Number.isFinite(n)) return '∞';
-  const units = ['', 'K', 'M', 'B', 'T', 'Qa', 'Qi', 'Sx'];
+  const units = ['', 'K', 'M', 'B', 'T', 'Qa', 'Qi', 'Sx', 'Sp', 'Oc'];
   let u = 0;
-  while (Math.abs(n) >= 1000 && u < units.length - 1) { n /= 1000; u++; }
-  const s = u === 0 ? String(Math.floor(n)) : n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2);
-  return s + units[u];
+  let v = n;
+  while (Math.abs(v) >= 1000 && u < units.length - 1) { v /= 1000; u++; }
+  for (;;) {
+    const str = u === 0 ? String(Math.floor(v))
+      : Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2);
+    // 进位: 999.6K 四舍五入成 1000K 时升一档显示 1.00M
+    if (Math.abs(parseFloat(str)) >= 1000 && u < units.length - 1) { v /= 1000; u++; continue; }
+    return str + units[u];
+  }
+}
+/** 目标价向上取整显示（进度条分母不许出现 15/15 还没攒够）。 */
+export function fmtCeil(n: number): string {
+  return fmt(Math.ceil(n));
+}
+/** 还差多少：差额>0 时至少显示 1，不出现「还差0」。 */
+export function fmtShort(diff: number): string {
+  return diff > 0 ? fmt(Math.max(1, Math.ceil(diff))) : fmt(0);
 }
 /** Rate formatting shared by the top counter and station cards (one
  * 口径）: sub-10 rates keep one decimal instead of flooring to 0. */
@@ -44,7 +58,11 @@ export function fmtTime(sec: number): string {
 const $ = (id: string) => document.getElementById(id)!;
 const TABS = ['shop', 'upgrades', 'achievements', 'prestige', 'settings'] as const;
 
-export interface AchView { id: string; icon: string; name: string; desc: string; progress: number; done: boolean }
+export interface AchView {
+  id: string; icon: string; name: string; desc: string;
+  progress: number; done: boolean; cur: number; target: number;
+}
+export interface BoostState { instantCdSec: number; doubleCdSec: number }
 export interface ChoiceOption { id: string; icon: string; tag?: string; name: string; desc: string }
 export interface SettingsView { lang: string; sound: boolean; music: boolean }
 
@@ -53,6 +71,8 @@ interface GoalState {
   frac: number; progress: string; ready: boolean;
   tutorialKey?: string; tutorialVars?: Record<string, string | number>;
   target: HTMLElement | null;
+  /** 当前目标要攒到的金币数（升级确认只在真影响目标时弹）。 */
+  targetCost?: number;
   /** 推进当前目标的购买键（攒钱中也标 🎯 虚线框，发光只在 ready 时）。 */
   purchaseTarget?: HTMLElement | null;
   /** 同样推进目标的备选购买键（如 grow 的雇猫路线），攒钱中不降级。 */
@@ -72,8 +92,31 @@ function saveTutorialDone(done: Set<string>): void {
 }
 
 export class Hud {
-  private stationEls = new Map<string, { root: HTMLElement; meta: HTMLElement; buy: HTMLButtonElement; hire: HTMLButtonElement; name: HTMLElement; desc: HTMLElement }>();
+  private stationEls = new Map<string, {
+    root: HTMLElement; meta: HTMLElement; buy: HTMLButtonElement; hire: HTMLButtonElement;
+    name: HTMLElement; desc: HTMLElement; ico: HTMLButtonElement; cd: HTMLElement;
+  }>();
   private toastTimer = 0;
+  private toastQueue: string[] = [];
+  private toastShowing = false;
+  // 增量渲染: 页签卡片按 id 复用, 每秒只改文本/状态, 不重建 DOM 丢焦点
+  private upgradeEls = new Map<string, { card: HTMLElement; btn: HTMLButtonElement; sig: string }>();
+  private achEls = new Map<string, { row: HTMLElement; sig: string }>();
+  private prestigeEls: {
+    title: HTMLElement; desc: HTMLElement; cur: HTMLElement; gain: HTMLElement;
+    btn: HTMLButtonElement; talentsCard: HTMLElement; sig: string;
+  } | null = null;
+  private settingsEls: {
+    sel: HTMLSelectElement; sound: HTMLButtonElement; music: HTMLButtonElement;
+    labels: HTMLElement[]; sig: string;
+  } | null = null;
+  private pagesStale = true; // 语言切换后整页重建一次
+  private upgradesExpanded = false;
+  private upgradesToggle: HTMLButtonElement | null = null;
+  private prevOutput = new Map<string, number>();
+  private outputToastAt = 0;
+  private stageSize = '';
+  demoMode = false;
   private adsShown: boolean | null = null; // null=首帧未判（老存档直接显示不弹提示）
   private modalResolve: ((primary: boolean) => void) | null = null;
   // 目标梯子状态
@@ -88,6 +131,8 @@ export class Hud {
   private lastInputAt = 0;
   private storyChain: Promise<unknown> = Promise.resolve();
   private modalIsStory = false;
+  private modalDismiss: 'primary' | 'secondary' = 'secondary';
+  private cancelChoices: (() => void) | null = null;
   // 教学气泡淡出计时（同一阶段停留过久自动变淡，不常驻抢画面）
   private bubbleKey = '';
   private bubbleSince = 0;
@@ -95,20 +140,35 @@ export class Hud {
   constructor(private t: TFn, private cb: HudCallbacks) {
     this.buildGoalBar();
     this.buildTabs();
-    $('boost-double').addEventListener('click', () => cb.onBoost('double'));
-    $('boost-instant').addEventListener('click', () => cb.onBoost('instant'));
+    // 禁用态按钮可点: 给 toast 解释原因, 不装死 (aria-disabled 而非 disabled)
+    const boostClick = (kind: 'double' | 'instant') => () => {
+      const btn = $(kind === 'double' ? 'boost-double' : 'boost-instant') as HTMLButtonElement;
+      if (btn.getAttribute('aria-disabled') === 'true') {
+        if (btn.dataset.reason) this.toast(btn.dataset.reason, true);
+        return;
+      }
+      cb.onBoost(kind);
+    };
+    $('boost-double').addEventListener('click', boostClick('double'));
+    $('boost-instant').addEventListener('click', boostClick('instant'));
     $('modal-primary').addEventListener('click', () => this.closeModal(true));
     $('modal-secondary').addEventListener('click', () => this.closeModal(false));
     const markInput = () => { this.lastInputAt = performance.now(); };
     window.addEventListener('pointerdown', markInput, true);
     window.addEventListener('keydown', markInput, true);
-    // 故事弹窗可跳过：点遮罩空白 / Esc 直接关（确认类弹窗不走这条，防误关）
+    // 弹窗关闭方式一致: 点遮罩空白 / Esc = 取消（次按钮）；
+    // 离线领取类 dismiss='primary'（关掉=收下基础奖励，不丢钱）；
+    // 选择卡 Esc = 稍后再选。确认类绝不因误点遮罩而执行。
     $('modal-overlay').addEventListener('click', (e) => {
-      if (this.modalIsStory && e.target === $('modal-overlay')) this.closeModal(false);
+      if (e.target === $('modal-overlay') && this.modalResolve)
+        this.closeModal(this.modalDismiss === 'primary');
     });
     window.addEventListener('keydown', (e) => {
-      if (this.modalIsStory && e.key === 'Escape') this.closeModal(false);
+      if (e.key !== 'Escape') return;
+      if ($('choice-overlay').classList.contains('on')) this.cancelChoices?.();
+      else if (this.modalResolve) this.closeModal(this.modalDismiss === 'primary');
     });
+    window.addEventListener('resize', () => this.layoutOverlays());
     $('boost-bar').style.display = 'none'; // 首帧 render 前先藏，防广告按钮闪现首屏
     const note = document.createElement('div');
     note.id = 'boost-note'; note.style.display = 'none';
@@ -131,8 +191,15 @@ export class Hud {
       $('star-pill').append(starLabel);
     }
     starLabel.textContent = t('hud.starLabel');
-    $('boost-double').textContent = t('boost.double');
-    $('boost-instant').textContent = t('boost.instant');
+    // 无广告 SDK 时文案说分享, 有 SDK 才说看广告 (文案与行为一致)
+    const ads = adsAvailable();
+    const dbl = $('boost-double') as HTMLButtonElement;
+    const inst = $('boost-instant') as HTMLButtonElement;
+    if (dbl.getAttribute('aria-disabled') !== 'true')
+      dbl.textContent = t(ads ? 'boost.double' : 'boost.doubleShare');
+    if (inst.getAttribute('aria-disabled') !== 'true')
+      inst.textContent = t(ads ? 'boost.instant' : 'boost.instantShare');
+    this.pagesStale = true; // 语言/文案变了, 页签下次渲染整页重建一次
     document.querySelectorAll<HTMLElement>('.tab').forEach((el) => {
       const key = el.dataset.tab!;
       el.childNodes[0].textContent = t(`tab.${key}`);
@@ -167,44 +234,112 @@ export class Hud {
     document.querySelector(`.tab[data-tab="${tab}"] .dot`)?.classList.add('on');
   }
 
-  /** 每帧/每 tick 刷新数值（只改文本与 disabled，不重建 DOM）。 */
-  render(v: GameView): void {
+  /** 画布锚定: boost/派对药丸/横幅贴画布矩形, 不飘到画布外 (1920 大屏 letterbox)。 */
+  layoutOverlays(): boolean {
+    const stage = $('stage');
+    const canvas = document.querySelector<HTMLCanvasElement>('#game canvas');
+    if (!canvas) return false;
+    const sr = stage.getBoundingClientRect();
+    if (!sr.width || !sr.height) return false;
+    // 画布 CSS 尺寸自己按 4:3 fit 舞台 (Phaser FIT 在目标条高度变化后
+    // 不重算, 1920 下画布会高出舞台被裁): 尺寸/位置都锚定舞台矩形。
+    const fitW = Math.min(sr.width, sr.height * 4 / 3);
+    const fitH = fitW * 3 / 4;
+    canvas.style.width = `${fitW}px`;
+    canvas.style.height = `${fitH}px`;
+    canvas.style.margin = '0';
+    canvas.style.position = 'absolute';
+    canvas.style.left = `${(sr.width - fitW) / 2}px`;
+    canvas.style.top = `${(sr.height - fitH) / 2}px`;
+    const cr = canvas.getBoundingClientRect();
+    if (!cr.width) return false;
+    const left = Math.max(0, cr.left - sr.left);
+    const top = Math.max(0, cr.top - sr.top);
+    const right = Math.max(0, sr.right - cr.right);
+    const boost = $('boost-bar');
+    boost.style.left = `${left + 8}px`;
+    boost.style.top = `${top + 8}px`;
+    const pill = document.getElementById('event-timer');
+    if (pill) { pill.style.right = `${right + 8}px`; pill.style.top = `${top + 8}px`; }
+    const note = document.getElementById('party-note');
+    if (note) { note.style.right = `${right + 8}px`; note.style.top = `${top + 46}px`; }
+    const banner = $('banner');
+    banner.style.left = `${left + cr.width / 2}px`;
+    banner.style.top = `${top + 14}px`;
+    const hint = $('tap-hint');
+    hint.style.left = `${left + cr.width / 2}px`;
+    hint.style.bottom = `${Math.max(8, sr.bottom - cr.bottom + 10)}px`;
+    return true;
+  }
+
+  /** 每帧/每 tick 刷新数值（只改文本与状态，不重建 DOM）。 */
+  render(v: GameView, boost?: BoostState): void {
     const t = this.t;
     $('coins').textContent = fmt(v.coins);
     $('rate').textContent = t('hud.perSecond', { n: fmtRate(v.perSecond) });
     $('stars').textContent = fmt(v.stars);
     const starLabel = document.getElementById('star-label');
     if (starLabel) starLabel.style.display = v.stars > 0 ? 'none' : '';
-    const dbl = $('boost-double') as HTMLButtonElement;
-    if (v.boostLeftSec > 0) { dbl.disabled = true; dbl.textContent = t('boost.active', { n: fmtTime(v.boostLeftSec) }); }
-    else if (dbl.disabled) { dbl.disabled = false; dbl.textContent = t('boost.double'); }
+    // boost 两按钮: 生效中/冷却中禁用并显示倒计时, 点击给 toast 解释
+    const ads = adsAvailable();
+    const setBoost = (id: string, labelKey: string, cdSec: number, activeSec: number) => {
+      const btn = $(id) as HTMLButtonElement;
+      if (activeSec > 0) {
+        btn.setAttribute('aria-disabled', 'true');
+        btn.classList.add('is-disabled');
+        btn.textContent = t('boost.active', { n: fmtTime(activeSec) });
+        btn.dataset.reason = t('boost.activeToast', { n: fmtTime(activeSec) });
+      } else if (cdSec > 0) {
+        btn.setAttribute('aria-disabled', 'true');
+        btn.classList.add('is-disabled');
+        btn.textContent = `${t(labelKey)} · ${t('boost.cooldown', { n: fmtTime(cdSec) })}`;
+        btn.dataset.reason = t('boost.cooldownToast', { n: fmtTime(cdSec) });
+      } else {
+        btn.removeAttribute('aria-disabled');
+        btn.classList.remove('is-disabled');
+        btn.textContent = t(labelKey);
+        delete btn.dataset.reason;
+      }
+    };
+    setBoost('boost-double', ads ? 'boost.double' : 'boost.doubleShare',
+      boost?.doubleCdSec ?? 0, v.boostLeftSec);
+    setBoost('boost-instant', ads ? 'boost.instant' : 'boost.instantShare',
+      boost?.instantCdSec ?? 0, 0);
     // 广告/激励按钮首局隐藏：雇到第一个店员才出现并轻提示用途（延迟避开入职 toast）
     const unlocked = adsUnlocked(v.stations);
     if (unlocked !== this.adsShown) {
       const bar = $('boost-bar');
       bar.style.display = unlocked ? '' : 'none';
       if (unlocked && this.adsShown === false) {
-        // 雇到第一只猫才从左上角滑入（小尺寸不挡画面中央），首次出现带一句说明
         bar.classList.remove('boost-in'); void bar.offsetWidth; bar.classList.add('boost-in');
         const note = document.getElementById('boost-note');
         if (note) {
-          note.textContent = t('ads.unlock.toast');
+          note.textContent = t(ads ? 'ads.unlock.toast' : 'ads.unlock.toastShare');
           note.style.display = '';
           setTimeout(() => { note.style.display = 'none'; }, 8000);
         }
       }
       this.adsShown = unlocked;
+      this.layoutOverlays();
     }
+    // 派对药丸首局解释: 第一次看到倒计时时在药丸下方挂一句说明
+    if (v.nextEventInSec > 0 && !this.demoMode) this.maybePartyNote();
+    // 画布尺寸变了才重锚定 (resize/旋转/面板变化)
+    const stage = $('stage');
+    const canvasEl = document.querySelector<HTMLCanvasElement>('#game canvas');
+    const sizeKey = `${stage.clientWidth}x${stage.clientHeight}|${canvasEl?.clientWidth ?? 0}x${canvasEl?.clientHeight ?? 0}`;
+    if (sizeKey !== this.stageSize && this.layoutOverlays()) this.stageSize = sizeKey;
 
     const shop = $('page-shop');
-    for (const s of v.stations) {
+    v.stations.forEach((s, idx) => {
       let els = this.stationEls.get(s.id);
       if (!els) {
         const root = document.createElement('div');
         root.className = 'station';
         root.innerHTML = `
-          <div class="s-ico" style="background:${STATION_VISUAL[s.id].css}">${STATION_VISUAL[s.id].emoji}
-            <img src="${ASSET_PATHS.station(s.id)}" alt="" onerror="this.remove()"></div>
+          <button type="button" class="s-ico" style="background:${STATION_VISUAL[s.id].css}">${STATION_VISUAL[s.id].emoji}
+            <img src="${ASSET_PATHS.station(s.id)}" alt="" onerror="this.remove()">
+            <span class="s-cd"></span></button>
           <div class="s-mid"><div class="s-name"></div><div class="s-desc"></div><div class="s-meta"></div></div>
           <div class="s-btns"><button class="buy-btn"></button><button class="hire-btn"></button></div>`;
         shop.append(root);
@@ -215,41 +350,118 @@ export class Hud {
           hire: root.querySelector('.hire-btn')!,
           name: root.querySelector('.s-name')!,
           desc: root.querySelector('.s-desc')!,
+          ico: root.querySelector('.s-ico')!,
+          cd: root.querySelector('.s-cd')!,
         };
-        els.buy.addEventListener('click', () => this.cb.onBuy(s.id));
-        root.querySelector('.s-ico')!.addEventListener('click', () => this.cb.onServe(s.id));
-        els.hire.addEventListener('click', () => this.cb.onHire(s.id));
+        // 禁用态可点给解释; 可买才真买 (键盘 Enter 同样走 click)
+        const guard = (btn: HTMLButtonElement, fn: () => void) => () => {
+          if (btn.getAttribute('aria-disabled') === 'true') {
+            if (btn.dataset.reason) this.toast(btn.dataset.reason, true);
+            return;
+          }
+          fn();
+        };
+        els.buy.addEventListener('click', guard(els.buy, () => this.cb.onBuy(s.id)));
+        els.ico.addEventListener('click', () => this.cb.onServe(s.id));
+        els.hire.addEventListener('click', guard(els.hire, () => this.cb.onHire(s.id)));
         this.stationEls.set(s.id, els);
         this.refreshStaticText();
       }
       els.root.classList.toggle('locked', !s.unlocked);
+      const prevStation = idx > 0 ? v.stations[idx - 1] : null;
       els.meta.textContent = s.level > 0
         ? `${t('shop.level', { n: s.level })} · `
           + (s.output > 0 ? t('shop.output', { n: fmtRate(s.output) }) : t('shop.needsManager'))
           + (s.specNameKey ? ` · ⭐ ${t(s.specNameKey)}` : s.specPending ? ` · ✨ ${t('spec.ready')}` : '')
-        : t(s.unlocked ? 'shop.notOwned' : 'shop.locked');
-      // 三态一眼分清：可买=正常色+「可买」小字（非目标也一样，不装灰）；
-      // 买不起但能攒=暖色+「攒钱中·还差X」；真正不可用（未解锁/没开站）才灰。
-      const setBtn = (btn: HTMLButtonElement, main: string, sub: string, state: string) => {
-        btn.innerHTML = `<span>${main}</span><small>${sub}</small>`;
-        btn.classList.remove('can-buy', 'saving', 'unavailable');
+        : !s.unlocked && prevStation
+          ? t('shop.lockedNeed', { station: t(`station.${prevStation.id}.name`) })
+          : t('shop.notOwned');
+      // 单站产出明显倒退 (派对/加速结束) 给一句解释, 不让人以为站坏了
+      const prevOut = this.prevOutput.get(s.id) ?? 0;
+      if (prevOut > 0 && s.output > 0 && s.output < prevOut * 0.62
+        && Date.now() - this.outputToastAt > 45000 && !this.demoMode) {
+        this.outputToastAt = Date.now();
+        this.toast(t('shop.outputBack', { station: t(`station.${s.id}.name`) }));
+      }
+      this.prevOutput.set(s.id, s.output);
+      // 手动服务提示 + 冷却反馈: 图标 title/aria + 冷却秒数徽标 + 可服务脉冲
+      const handPoured = s.specNameKey?.includes('terraceHandPoured');
+      const canServe = s.level > 0 && (!s.manager || handPoured) && s.cooldown <= 0;
+      els.ico.classList.toggle('serve-ready', canServe);
+      els.ico.title = s.level === 0 ? t('shop.serveNoStation')
+        : s.cooldown > 0 ? t('shop.serveCooldown', { n: Math.ceil(s.cooldown) })
+        : s.manager && !handPoured ? t('shop.serveManaged')
+        : t('shop.serveHint', { n: fmt(s.serveGain) });
+      els.ico.setAttribute('aria-label', `${t(`station.${s.id}.name`)} — ${els.ico.title}`);
+      els.cd.textContent = s.cooldown > 0 ? `${Math.ceil(s.cooldown)}` : '';
+      els.cd.style.display = s.cooldown > 0 ? '' : 'none';
+      // 三态一眼分清：可买=正常色+「可买」；买不起=暖色+「还差X」；不可用才灰。
+      // 一律 aria-disabled 不用 disabled: 可聚焦、可点出解释、不丢焦点。
+      const setBtn = (btn: HTMLButtonElement, main: string, sub: string,
+        state: string, reason?: string) => {
+        const html = `<span>${main}</span><small>${sub}</small>`;
+        if (btn.innerHTML !== html) btn.innerHTML = html;
+        btn.classList.remove('can-buy', 'saving', 'unavailable', 'done', 'is-disabled');
         btn.classList.add(state);
+        if (state === 'can-buy') {
+          btn.removeAttribute('aria-disabled');
+          delete btn.dataset.reason;
+        } else {
+          btn.setAttribute('aria-disabled', 'true');
+          btn.classList.add('is-disabled');
+          btn.dataset.reason = reason ?? sub;
+        }
       };
-      if (!s.unlocked) { els.buy.disabled = true; setBtn(els.buy, `🪙 ${fmt(s.cost)}`, t('shop.lockedBtn'), 'unavailable'); }
-      else if (v.coins < s.cost) { els.buy.disabled = true; setBtn(els.buy, `🪙 ${fmt(s.cost)}`, t('shop.saving', { n: fmt(s.cost - v.coins) }), 'saving'); }
-      else { els.buy.disabled = false; setBtn(els.buy, `🪙 ${fmt(s.cost)}`, t('shop.canBuy'), 'can-buy'); }
+      if (!s.unlocked) {
+        setBtn(els.buy, `🪙 ${fmt(s.cost)}`, t('shop.lockedBtn'), 'unavailable',
+          prevStation ? t('shop.lockedNeed', { station: t(`station.${prevStation.id}.name`) }) : undefined);
+      } else if (v.coins < s.cost) {
+        setBtn(els.buy, `🪙 ${fmt(s.cost)}`, t('shop.saving', { n: fmtShort(s.cost - v.coins) }),
+          'saving', t('shop.saving', { n: fmtShort(s.cost - v.coins) }));
+      } else {
+        setBtn(els.buy, `🪙 ${fmt(s.cost)}`, t('shop.canBuy'), 'can-buy');
+      }
       if (s.manager) {
+        els.hire.className = 'hire-btn done is-disabled';
         els.hire.textContent = t('shop.managed');
-        els.hire.className = 'hire-btn done'; els.hire.disabled = true;
+        els.hire.setAttribute('aria-disabled', 'true');
+        els.hire.dataset.reason = t('shop.serveManaged');
+      } else if (s.level === 0) {
+        els.hire.className = 'hire-btn';
+        setBtn(els.hire, `🐾 ${t('shop.hire')} · ${fmt(s.managerCost)}`,
+          t('shop.needStation'), 'unavailable', t('shop.needStation'));
+      } else if (v.coins < s.managerCost) {
+        els.hire.className = 'hire-btn';
+        setBtn(els.hire, `🐾 ${t('shop.hire')} · ${fmt(s.managerCost)}`,
+          t('shop.saving', { n: fmtShort(s.managerCost - v.coins) }), 'saving',
+          t('shop.saving', { n: fmtShort(s.managerCost - v.coins) }));
       } else {
         els.hire.className = 'hire-btn';
-        if (s.level === 0) { els.hire.disabled = true; setBtn(els.hire, `🐾 ${t('shop.hire')} · ${fmt(s.managerCost)}`, t('shop.needStation'), 'unavailable'); }
-        else if (v.coins < s.managerCost) { els.hire.disabled = true; setBtn(els.hire, `🐾 ${t('shop.hire')} · ${fmt(s.managerCost)}`, t('shop.saving', { n: fmt(s.managerCost - v.coins) }), 'saving'); }
-        else { els.hire.disabled = false; setBtn(els.hire, `🐾 ${t('shop.hire')} · ${fmt(s.managerCost)}`, t('shop.canBuy'), 'can-buy'); }
+        setBtn(els.hire, `🐾 ${t('shop.hire')} · ${fmt(s.managerCost)}`, t('shop.canBuy'), 'can-buy');
       }
-    }
+    });
     this.lastView = v;
     this.renderGoal(v);
+  }
+
+  private partyNoteShown = false;
+  private maybePartyNote(): void {
+    if (this.partyNoteShown) return;
+    this.partyNoteShown = true;
+    try {
+      if (localStorage.getItem('cozy-cat-cafe:party-note-seen')) return;
+      localStorage.setItem('cozy-cat-cafe:party-note-seen', '1');
+    } catch { /* 忽略 */ }
+    let note = document.getElementById('party-note');
+    if (!note) {
+      note = document.createElement('div');
+      note.id = 'party-note';
+      $('stage').append(note);
+    }
+    note.textContent = this.t('event.party.note');
+    note.style.display = '';
+    this.layoutOverlays();
+    setTimeout(() => { if (note) note.style.display = 'none'; }, 9000);
   }
 
   popStation(id: string): void {
@@ -261,117 +473,264 @@ export class Hud {
   renderUpgrades(v: GameView): void {
     const t = this.t;
     const page = $('page-upgrades');
-    page.innerHTML = '';
-    // 发光硬门：目标未达成（攒站/雇猫阶段）升级键一律降级，绝不先亮诱导花掉攒站钱。
-    // 现算目标阶段，不吃 renderGoal 的旧值（renderPages 每秒才跑一次）。
-    const savingGoal = this.computeGoal(v).index <= 4; // 攒站/雇猫/扩站期（目标 1-5/6）
-    for (const u of v.upgrades) {
-      // 改道项硬门：没做过前期二选一前不显示（没见过金爪/快手就冒出改道只会让人懵）；
-      // 已选路线后也只显示改去另一条的那一项。
-      if (u.id === 'switchGoldenClaw' && v.earlyPath !== 'quickPaws') continue;
-      if (u.id === 'switchQuickPaws' && v.earlyPath !== 'goldenClaw') continue;
-      const card = document.createElement('div');
-      card.className = 'card';
-      const nm = t(u.nameKey); const ds = t(u.descKey);
-      card.innerHTML = `<h3>${nm === u.nameKey ? u.fallbackName : nm}</h3><p>${ds === u.descKey ? '' : ds}</p>`;
-      const btn = document.createElement('button');
-      btn.className = 'big-btn';
-      btn.disabled = u.owned || v.coins < u.cost;
-      if (u.owned) btn.textContent = `✓ ${t('upgrade.owned')}`;
-      else if (v.coins < u.cost) {
-        btn.classList.add('saving');
-        btn.innerHTML = `<span>🪙 ${fmt(u.cost)}</span><small>${t('shop.saving', { n: fmt(u.cost - v.coins) })}</small>`;
-      } else {
-        btn.classList.add('can-buy');
-        btn.innerHTML = `<span>🪙 ${fmt(u.cost)}</span><small>${t('shop.canBuy')}</small>`;
-      }
-      if (savingGoal && !u.owned) { btn.classList.add('muted'); card.classList.add('muted'); }
-      btn.addEventListener('click', async () => {
-        // 攒站期 muted 升级二次确认：150 敏捷猫爪与雇猫同价，误点花掉
-        // 目标钱会把躺赚再推迟几分钟；默认项是「先攒目标」。
-        if (savingGoal && !u.owned) {
-          const zh = /目标/.test(t('goal.label', { n: 1, total: 6 }));
-          const ok = await this.modal({
-            icon: '🎯',
-            title: zh ? '先攒目标钱？' : 'Save for your goal first?',
-            body: zh
-              ? `这 ${fmt(u.cost)} 金币正是攒雇猫/开新站的钱，花掉会推迟目标。确定要先买这个升级吗？`
-              : `These ${fmt(u.cost)} coins are your goal savings for hiring a cat / opening a station. Buy this upgrade first anyway?`,
-            primary: zh ? '还是买升级' : 'Buy upgrade anyway',
-            secondary: zh ? '先攒目标' : 'Keep saving',
-          });
-          if (!ok) return;
-        }
-        this.cb.onUpgrade(u.id);
-      });
-      card.append(btn);
-      page.append(card);
+    if (this.pagesStale) { // 语言切换后整页重建一次, 平时增量更新不丢焦点
+      page.innerHTML = '';
+      this.upgradeEls.clear();
+      this.upgradesToggle = null;
     }
+    const laterThreshold = Math.max(5000, v.coins * 20);
+    let laterCount = 0;
+    const seen = new Set<string>();
+    for (const u of v.upgrades) {
+      seen.add(u.id);
+      let els = this.upgradeEls.get(u.id);
+      if (!els) {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.dataset.upgradeId = u.id;
+        const nm = t(u.nameKey); const ds = t(u.descKey);
+        const h = document.createElement('h3');
+        h.textContent = nm === u.nameKey ? u.fallbackName : nm;
+        const desc = document.createElement('p');
+        desc.textContent = ds === u.descKey ? '' : ds;
+        const btn = document.createElement('button');
+        btn.className = 'big-btn';
+        btn.addEventListener('click', async () => {
+          const cur = this.lastView?.upgrades.find((x) => x.id === u.id) ?? u;
+          if (btn.getAttribute('aria-disabled') === 'true') {
+            if (btn.dataset.reason) this.toast(btn.dataset.reason, true);
+            return;
+          }
+          // 攒目标期确认: 只在买完仍攒不够目标时弹, 文案带真实数字
+          const view = this.lastView;
+          if (view && !cur.id.startsWith('switch')) {
+            const g = this.computeGoal(view);
+            const target = g.targetCost ?? 0;
+            if (g.index <= 4 && target > 0 && view.coins - cur.cost < target) {
+              const ok = await this.modal({
+                icon: '🎯',
+                title: t('upgrade.savingConfirmTitle'),
+                body: t('upgrade.savingConfirm', {
+                  target: fmtCeil(target), coins: fmt(view.coins),
+                  cost: fmt(cur.cost), left: fmt(Math.max(0, view.coins - cur.cost)),
+                  short: fmtShort(target - (view.coins - cur.cost)),
+                }),
+                primary: t('upgrade.buyAnyway'),
+                secondary: t('upgrade.keepSaving'),
+              });
+              if (!ok) return;
+            }
+          }
+          this.cb.onUpgrade(u.id);
+        });
+        card.append(h, desc, btn);
+        page.append(card);
+        els = { card, btn, sig: '' };
+        this.upgradeEls.set(u.id, els);
+      }
+      const isLater = !u.owned && (u.locked || u.cost > laterThreshold);
+      if (isLater) laterCount++;
+      els.card.style.display = isLater && !this.upgradesExpanded ? 'none' : '';
+      els.card.classList.toggle('later', isLater);
+      // 可买按钮正常亮度; 只有真买不起/未解锁才降级
+      const state = u.owned ? 'owned' : u.locked ? 'locked'
+        : v.coins < u.cost ? 'saving' : 'can-buy';
+      const sig = `${state}|${u.cost}|${state === 'saving' ? fmtShort(u.cost - v.coins) : ''}`;
+      if (els.sig !== sig) {
+        els.sig = sig;
+        const btn = els.btn;
+        btn.className = 'big-btn';
+        if (u.owned) {
+          btn.textContent = `✓ ${t('upgrade.owned')}`;
+          btn.setAttribute('aria-disabled', 'true');
+          btn.classList.add('is-disabled');
+          btn.dataset.reason = t('toast.owned');
+        } else if (u.locked) {
+          const need = t('upgrade.lockedNeed', {
+            station: u.stationId ? t(`station.${u.stationId}.name`) : '',
+            n: u.requiresOwned ?? 0,
+          });
+          btn.innerHTML = `<span>🔒 🪙 ${fmt(u.cost)}</span><small>${need}</small>`;
+          btn.setAttribute('aria-disabled', 'true');
+          btn.classList.add('is-disabled', 'unavailable');
+          btn.dataset.reason = need;
+        } else if (v.coins < u.cost) {
+          btn.innerHTML = `<span>🪙 ${fmt(u.cost)}</span><small>${t('shop.saving', { n: fmtShort(u.cost - v.coins) })}</small>`;
+          btn.setAttribute('aria-disabled', 'true');
+          btn.classList.add('is-disabled', 'saving');
+          btn.dataset.reason = t('shop.saving', { n: fmtShort(u.cost - v.coins) });
+        } else {
+          btn.innerHTML = `<span>🪙 ${fmt(u.cost)}</span><small>${t('shop.canBuy')}</small>`;
+          btn.removeAttribute('aria-disabled');
+          btn.classList.add('can-buy');
+          delete btn.dataset.reason;
+        }
+      }
+    }
+    for (const [id, els] of this.upgradeEls) {
+      if (!seen.has(id)) { els.card.remove(); this.upgradeEls.delete(id); }
+    }
+    // 远期升级折叠开关 (新鲜局不被几十张远期卡淹没)
+    if (!this.upgradesToggle) {
+      this.upgradesToggle = document.createElement('button');
+      this.upgradesToggle.className = 'ghost-btn later-toggle';
+      this.upgradesToggle.addEventListener('click', () => {
+        this.upgradesExpanded = !this.upgradesExpanded;
+        if (this.lastView) this.renderUpgrades(this.lastView);
+      });
+      page.append(this.upgradesToggle);
+    }
+    this.upgradesToggle.style.display = laterCount > 0 ? '' : 'none';
+    this.upgradesToggle.textContent = this.upgradesExpanded
+      ? t('upgrade.laterHide') : `▸ ${t('upgrade.later', { n: laterCount })}`;
+    if (page.lastElementChild !== this.upgradesToggle) page.append(this.upgradesToggle);
   }
 
   renderAchievements(list: AchView[]): void {
     const page = $('page-achievements');
-    page.innerHTML = '';
-    const card = document.createElement('div');
-    card.className = 'card';
-    for (const a of list) {
-      const row = document.createElement('div');
-      row.className = `ach${a.done ? '' : ' locked'}`;
-      row.innerHTML = `<div class="a-ico">${a.done ? a.icon : '🔒'}</div>
-        <div style="flex:1"><div class="a-name">${a.done ? a.name : this.t('ach.locked')}</div>
-        <div class="a-desc">${a.desc}</div>
-        <div class="bar"><i style="width:${Math.min(100, a.progress * 100)}%"></i></div></div>`;
-      card.append(row);
+    if (this.pagesStale) { page.innerHTML = ''; this.achEls.clear(); }
+    let card = page.querySelector<HTMLElement>('.card');
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'card';
+      page.append(card);
     }
-    page.append(card);
+    for (const a of list) {
+      let els = this.achEls.get(a.id);
+      if (!els) {
+        const row = document.createElement('div');
+        row.innerHTML = `<div class="a-ico"></div>
+          <div style="flex:1"><div class="a-name"></div>
+          <div class="a-desc"></div>
+          <div class="bar"><i></i></div>
+          <div class="a-prog"></div></div>`;
+        card.append(row);
+        els = { row, sig: '' };
+        this.achEls.set(a.id, els);
+      }
+      const sig = `${a.done}|${Math.floor(a.cur)}|${a.target}`;
+      if (els.sig !== sig) {
+        els.sig = sig;
+        const row = els.row;
+        row.className = `ach${a.done ? '' : ' locked'}`;
+        row.querySelector('.a-ico')!.textContent = a.done ? a.icon : '🔒';
+        // 未解锁隐藏名称与描述 (不剧透), 但给进度数字
+        row.querySelector('.a-name')!.textContent = a.done ? a.name : this.t('ach.locked');
+        row.querySelector('.a-desc')!.textContent = a.done ? a.desc : this.t('ach.hiddenDesc');
+        (row.querySelector('.bar>i') as HTMLElement).style.width =
+          `${Math.min(100, a.progress * 100)}%`;
+        row.querySelector('.a-prog')!.textContent = this.t('ach.progressNum', {
+          cur: fmt(Math.floor(a.cur)), target: fmt(a.target),
+        });
+      }
+    }
   }
 
   renderPrestige(v: GameView): void {
     const t = this.t;
     const page = $('page-prestige');
-    page.innerHTML = `<div class="card" style="text-align:center">
-      <div style="font-size:52px">⭐</div>
-      <h3>${t('prestige.title')}</h3>
-      <p>${t('prestige.desc')}</p>
-      <p><b>${t('prestige.current', { n: fmt(v.stars) })}</b><br>
-      ${v.prestigeGain > 0 ? t('prestige.gain', { n: fmt(v.prestigeGain) }) : t('prestige.locked')}</p></div>`;
-    const btn = document.createElement('button');
-    btn.className = 'big-btn';
-    btn.textContent = `⭐ ${t('prestige.button')}${v.prestigeGain > 0 ? ` (+${fmt(v.prestigeGain)})` : ''}`;
-    btn.disabled = v.prestigeGain <= 0;
-    btn.addEventListener('click', () => this.cb.onPrestige());
-    page.querySelector('.card')!.append(btn);
-    if (v.talents.length) {
+    if (this.pagesStale) { page.innerHTML = ''; this.prestigeEls = null; }
+    if (!this.prestigeEls) {
       const card = document.createElement('div');
       card.className = 'card';
-      card.innerHTML = `<h3>🌟 ${t('prestige.talents')}</h3>` + v.talents.map((tl) => {
-        const nm = t(tl.nameKey); const ds = t(tl.descKey);
-        return `<div class="ach"><div class="a-ico">${tl.route === 'click' ? '👆' : tl.route === 'auto' ? '🐾' : '✨'}</div>
-          <div style="flex:1"><div class="a-name">${nm === tl.nameKey ? tl.fallbackName : nm}${tl.count > 1 ? ` ×${tl.count}` : ''}</div>
-          <div class="a-desc">${ds === tl.descKey ? '' : ds}</div></div></div>`;
-      }).join('');
-      page.append(card);
+      card.style.textAlign = 'center';
+      card.innerHTML = `<div style="font-size:52px">⭐</div><h3></h3><p class="p-desc"></p>
+        <p><b class="p-cur"></b><br><span class="p-gain"></span></p>`;
+      const btn = document.createElement('button');
+      btn.className = 'big-btn';
+      btn.addEventListener('click', () => {
+        if (btn.getAttribute('aria-disabled') === 'true') {
+          if (btn.dataset.reason) this.toast(btn.dataset.reason, true);
+          return;
+        }
+        this.cb.onPrestige();
+      });
+      card.append(btn);
+      const talentsCard = document.createElement('div');
+      talentsCard.className = 'card';
+      page.append(card, talentsCard);
+      this.prestigeEls = {
+        title: card.querySelector('h3')!, desc: card.querySelector('.p-desc')!,
+        cur: card.querySelector('.p-cur')!, gain: card.querySelector('.p-gain')!,
+        btn, talentsCard, sig: '',
+      };
+    }
+    const els = this.prestigeEls;
+    const talentSig = v.talents.map((tl) => `${tl.id}x${tl.count}`).join(',');
+    const sig = `${v.stars}|${v.prestigeGain}|${talentSig}`;
+    if (els.sig !== sig) {
+      els.sig = sig;
+      els.title.textContent = t('prestige.title');
+      els.desc.textContent = t('prestige.desc');
+      els.cur.textContent = t('prestige.current', { n: fmt(v.stars) });
+      els.gain.textContent = v.prestigeGain > 0
+        ? t('prestige.gain', { n: fmt(v.prestigeGain) }) : t('prestige.locked');
+      els.btn.textContent = `⭐ ${t('prestige.button')}${v.prestigeGain > 0 ? ` (+${fmt(v.prestigeGain)})` : ''}`;
+      if (v.prestigeGain > 0) {
+        els.btn.removeAttribute('aria-disabled');
+        els.btn.classList.remove('is-disabled');
+        delete els.btn.dataset.reason;
+      } else {
+        els.btn.setAttribute('aria-disabled', 'true');
+        els.btn.classList.add('is-disabled');
+        els.btn.dataset.reason = t('prestige.lockedToast');
+      }
+      els.talentsCard.style.display = v.talents.length ? '' : 'none';
+      if (v.talents.length) {
+        els.talentsCard.innerHTML = `<h3>🌟 ${t('prestige.talents')}</h3>` + v.talents.map((tl) => {
+          const nm = t(tl.nameKey); const ds = t(tl.descKey);
+          return `<div class="ach"><div class="a-ico">${tl.route === 'click' ? '👆' : tl.route === 'auto' ? '🐾' : '✨'}</div>
+            <div style="flex:1"><div class="a-name">${nm === tl.nameKey ? tl.fallbackName : nm}${tl.count > 1 ? ` ×${tl.count}` : ''}</div>
+            <div class="a-desc">${ds === tl.descKey ? '' : ds}</div></div></div>`;
+        }).join('');
+      }
     }
   }
 
   renderSettings(s: SettingsView): void {
     const t = this.t;
     const page = $('page-settings');
-    page.innerHTML = `<div class="card">
-      <div class="set-row"><span>🌐 ${t('settings.language')}</span>
-        <select id="set-lang"><option value="en">English</option><option value="zh">中文</option></select></div>
-      <div class="set-row"><span>🔊 ${t('settings.sound')}</span>
-        <button class="toggle${s.sound ? ' on' : ''}" id="set-sound">${s.sound ? t('settings.on') : t('settings.off')}</button></div>
-      <div class="set-row"><span>🎵 ${t('settings.music')}</span>
-        <button class="toggle${s.music ? ' on' : ''}" id="set-music">${s.music ? t('settings.on') : t('settings.off')}</button></div>
-      <div class="set-row"><span>🗑️ ${t('settings.reset')}</span>
-        <button class="toggle" id="set-reset">${t('settings.reset')}</button></div></div>`;
-    const sel = page.querySelector<HTMLSelectElement>('#set-lang')!;
-    sel.value = s.lang;
-    sel.addEventListener('change', () => this.cb.onLang(sel.value));
-    page.querySelector('#set-sound')!.addEventListener('click', () => this.cb.onToggleSound());
-    page.querySelector('#set-music')!.addEventListener('click', () => this.cb.onToggleMusic());
-    page.querySelector('#set-reset')!.addEventListener('click', () => this.cb.onReset());
+    if (this.pagesStale) { page.innerHTML = ''; this.settingsEls = null; }
+    if (!this.settingsEls) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.innerHTML = `
+        <div class="set-row"><span class="set-label">🌐 ${t('settings.language')}</span>
+          <select id="set-lang"><option value="en">English</option><option value="zh">中文</option></select></div>
+        <div class="set-row"><span class="set-label">🔊 ${t('settings.sound')}</span>
+          <button class="toggle" id="set-sound"></button></div>
+        <div class="set-row"><span class="set-label">🎵 ${t('settings.music')}</span>
+          <button class="toggle" id="set-music"></button></div>
+        <div class="set-row"><span class="set-label">🗑️ ${t('settings.reset')}</span>
+          <button class="toggle" id="set-reset">${t('settings.reset')}</button></div>`;
+      page.append(card);
+      const sel = card.querySelector<HTMLSelectElement>('#set-lang')!;
+      sel.addEventListener('change', () => this.cb.onLang(sel.value));
+      const sound = card.querySelector<HTMLButtonElement>('#set-sound')!;
+      const music = card.querySelector<HTMLButtonElement>('#set-music')!;
+      sound.addEventListener('click', () => this.cb.onToggleSound());
+      music.addEventListener('click', () => this.cb.onToggleMusic());
+      card.querySelector('#set-reset')!.addEventListener('click', () => this.cb.onReset());
+      this.settingsEls = {
+        sel, sound, music,
+        labels: Array.from(card.querySelectorAll<HTMLElement>('.set-label')),
+        sig: '',
+      };
+    }
+    // 立即刷新开关状态 (不重建 DOM, 焦点不丢, 点击当场变样)
+    const els = this.settingsEls;
+    const sig = `${s.lang}|${s.sound}|${s.music}`;
+    if (els.sig !== sig) {
+      els.sig = sig;
+      if (document.activeElement !== els.sel) els.sel.value = s.lang;
+      els.sound.textContent = s.sound ? t('settings.on') : t('settings.off');
+      els.sound.className = `toggle${s.sound ? ' on' : ''}`;
+      els.sound.setAttribute('aria-pressed', String(s.sound));
+      els.music.textContent = s.music ? t('settings.on') : t('settings.off');
+      els.music.className = `toggle${s.music ? ' on' : ''}`;
+      els.music.setAttribute('aria-pressed', String(s.music));
+    }
+    this.pagesStale = false; // 本轮四页都已按新文案重建/更新
   }
 
   // ---------- 目标梯子 + 教学气泡 ----------
@@ -461,8 +820,11 @@ export class Hud {
     const nextNew = v.stations.find((s) => s.level === 0);
     const coinsGoal = (cost: number) => ({
       frac: cost > 0 ? Math.min(1, v.coins / cost) : 1,
-      progress: t('goal.progressCoins', { cur: fmt(Math.min(v.coins, cost)), target: fmt(cost) }),
+      progress: t('goal.progressCoins', {
+        cur: fmt(Math.min(v.coins, cost)), target: fmtCeil(cost),
+      }),
       ready: v.coins >= cost,
+      targetCost: cost,
     });
     const shopTarget = (el: HTMLElement | undefined, ready: boolean): HTMLElement | null => {
       if (!ready) return $('tap-zone'); // 还没攒够：箭头指回柜台赚钱
@@ -486,7 +848,7 @@ export class Hud {
         title: t('goal.buyFirst.title', { cost: fmt(first.cost), station: t(`station.${first.id}.name`) }),
         reward: g.ready ? t('goal.ready') : t('goal.buyFirst.reward'),
         ...g, tutorialKey: g.ready ? 'tutorial.buy' : 'tutorial.earn',
-        tutorialVars: { cur: fmt(Math.min(v.coins, first.cost)), target: fmt(first.cost) },
+        tutorialVars: { cur: fmt(Math.min(v.coins, first.cost)), target: fmtCeil(first.cost) },
         target: shopTarget(this.stationEls.get(first.id)?.buy, g.ready),
         purchaseTarget: this.stationEls.get(first.id)?.buy ?? null,
       };
@@ -508,7 +870,7 @@ export class Hud {
         }),
         reward: g.ready ? t('goal.ready') : t('goal.grow.reward'),
         ...g, tutorialKey: g.ready ? (glowBuy ? 'tutorial.buy' : 'tutorial.hire') : 'tutorial.earn',
-        tutorialVars: { cur: fmt(Math.min(v.coins, cheapest)), target: fmt(cheapest) },
+        tutorialVars: { cur: fmt(Math.min(v.coins, cheapest)), target: fmtCeil(cheapest) },
         target: shopTarget(
           glowBuy ? this.stationEls.get(nextNew.id)?.buy : this.stationEls.get(hireCand.id)?.hire,
           g.ready),
@@ -529,7 +891,7 @@ export class Hud {
         frac: Math.max(g.frac, owned.length / 4, totalUnits / 20),
         progress: g.progress, ready: g.ready,
         tutorialKey: g.ready ? 'tutorial.hire' : 'tutorial.earn',
-        tutorialVars: { cur: fmt(Math.min(v.coins, hireCand.managerCost)), target: fmt(hireCand.managerCost) },
+        tutorialVars: { cur: fmt(Math.min(v.coins, hireCand.managerCost)), target: fmtCeil(hireCand.managerCost) },
         target: shopTarget(this.stationEls.get(hireCand.id)?.hire, g.ready),
         purchaseTarget: this.stationEls.get(hireCand.id)?.hire ?? null,
       };
@@ -542,8 +904,9 @@ export class Hud {
         reward: ready ? t('goal.ready') : t('goal.expand.reward'),
         frac: Math.max(owned.length / 4, managers / 2),
         progress: t('goal.progressCount', { cur: owned.length, target: 4 }),
-        ready, tutorialKey: ready ? 'tutorial.buy' : 'tutorial.earn',
-        tutorialVars: { cur: fmt(Math.min(v.coins, nextNew.cost)), target: fmt(nextNew.cost) },
+        ready, targetCost: nextNew.cost,
+        tutorialKey: ready ? 'tutorial.buy' : 'tutorial.earn',
+        tutorialVars: { cur: fmt(Math.min(v.coins, nextNew.cost)), target: fmtCeil(nextNew.cost) },
         target: shopTarget(this.stationEls.get(nextNew.id)?.buy, ready),
         purchaseTarget: this.stationEls.get(nextNew.id)?.buy ?? null,
       };
@@ -638,7 +1001,7 @@ export class Hud {
     if (!bubble) return;
     const modalOpen = document.querySelector('.overlay.on') !== null;
     // 已完成阶段不再弹；声望过的老玩家不再弹教学（目标条仍常驻指路）
-    const show = Boolean(g.tutorialKey && g.target && !modalOpen
+    const show = Boolean(g.tutorialKey && g.target && !modalOpen && !this.demoMode
       && !this.tutorialDone.has(g.id) && v.stars === 0);
     // 与底部提示不重复：气泡在场时底部提示退场，只留一处（首屏也一样）
     const tapHint = document.getElementById('tap-hint');
@@ -720,12 +1083,28 @@ export class Hud {
       pill.classList.remove('bump'); void pill.offsetWidth; pill.classList.add('bump');
     }, 680);
   }
-  toast(text: string): void {
+  toast(text: string, urgent = false): void {
+    if (!text) return;
+    if (this.toastQueue.includes(text)) return;
+    if (this.toastShowing && $('toast').textContent === text) return;
+    if (this.toastQueue.length >= 8) this.toastQueue.pop();
+    // 用户刚点的反馈 (禁用解释/冷却) 插队到队首, 不被成就/里程碑刷掉
+    if (urgent) this.toastQueue.unshift(text);
+    else this.toastQueue.push(text);
+    if (!this.toastShowing) this.nextToast();
+  }
+  private nextToast(): void {
+    const text = this.toastQueue.shift();
     const el = $('toast');
+    if (!text) { this.toastShowing = false; el.classList.remove('on'); return; }
+    this.toastShowing = true;
     el.textContent = text;
     el.classList.add('on');
     clearTimeout(this.toastTimer);
-    this.toastTimer = window.setTimeout(() => el.classList.remove('on'), 2600);
+    this.toastTimer = window.setTimeout(() => {
+      el.classList.remove('on');
+      window.setTimeout(() => this.nextToast(), 180);
+    }, 2400);
   }
   banner(title: string, desc: string, countText = ''): void {
     const b = $('banner');
@@ -746,7 +1125,11 @@ export class Hud {
   }
   hideBanner(): void { $('banner').classList.remove('on'); }
 
-  modal(opts: { icon: string; title: string; body: string; primary: string; secondary?: string }): Promise<boolean> {
+  modal(opts: {
+    icon: string; title: string; body: string; primary: string; secondary?: string;
+    /** 点遮罩/Esc 的结果: 默认 secondary(取消); 离线领取用 primary(收下不丢钱)。 */
+    dismiss?: 'primary' | 'secondary';
+  }): Promise<boolean> {
     // 故事弹窗（📖）不打断连点：买首站后先排队，等玩家下一次停手
     // （2.5 秒无操作）或目标推进后短暂停顿（1.2 秒）再弹；二选一优先，
     // 故事不叠在选择卡上。多章排队逐个弹，不互相覆盖。
@@ -776,10 +1159,14 @@ export class Hud {
       { ...opts, secondary: opts.secondary ?? (skip === 'story.skip' ? 'Skip' : skip) }, true);
   }
   private openModal(
-    opts: { icon: string; title: string; body: string; primary: string; secondary?: string },
+    opts: {
+      icon: string; title: string; body: string; primary: string; secondary?: string;
+      dismiss?: 'primary' | 'secondary';
+    },
     isStory: boolean,
   ): Promise<boolean> {
     this.modalIsStory = isStory;
+    this.modalDismiss = opts.dismiss ?? 'secondary';
     $('modal-ico').textContent = opts.icon;
     $('modal-title').textContent = opts.title;
     $('modal-body').textContent = opts.body;
@@ -790,7 +1177,7 @@ export class Hud {
     $('modal-overlay').classList.add('on');
     return new Promise((resolve) => { this.modalResolve = resolve; });
   }
-  /** 专精二选一 / 天赋三选一：点卡即选，无取消（选完才能继续）。 */
+  /** 专精二选一 / 天赋三选一：点卡即选；也可稍后再选（不丢失，稍后重弹）。 */
   async showChoices(opts: { icon: string; title: string; body: string; options: ChoiceOption[] }): Promise<string> {
     // 二选一优先：故事弹窗已改停手后才弹（见 openStoryModal），不会抢在选择卡前面；
     // 这里只等已打开的弹窗关掉，不叠弹窗
@@ -804,6 +1191,23 @@ export class Hud {
     wrap.innerHTML = '';
     return new Promise((resolve) => {
       let picked = false;
+      const later = () => {
+        if (picked) return;
+        picked = true;
+        this.cancelChoices = null;
+        $('choice-overlay').classList.remove('on');
+        resolve('__later__');
+      };
+      this.cancelChoices = later;
+      let laterBtn = document.getElementById('choice-later') as HTMLButtonElement | null;
+      if (!laterBtn) {
+        laterBtn = document.createElement('button');
+        laterBtn.id = 'choice-later';
+        laterBtn.className = 'ghost-btn';
+        wrap.after(laterBtn);
+      }
+      laterBtn.textContent = this.t('choice.later');
+      laterBtn.onclick = later;
       for (const o of opts.options) {
         const card = document.createElement('button');
         card.type = 'button';
@@ -827,7 +1231,11 @@ export class Hud {
             if (c !== card) c.classList.add('dimmed');
             c.disabled = true;
           });
-          setTimeout(() => { $('choice-overlay').classList.remove('on'); resolve(o.id); }, 380);
+          setTimeout(() => {
+            this.cancelChoices = null;
+            $('choice-overlay').classList.remove('on');
+            resolve(o.id);
+          }, 380);
         };
         card.addEventListener('pointerdown', pick); // 按下即选，不等 click（防点两次没反应）
         card.addEventListener('click', pick); // 键盘 Enter 等无 pointerdown 的路径

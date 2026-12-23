@@ -279,7 +279,7 @@ export class CafeScene extends Phaser.Scene {
     this.tweens.add({ targets: img, y: -92, duration: 620 + (n % 5) * 70, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
     this.tweens.add({ targets: bubble, scale: 1.12, duration: 560, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
     if (golden) {
-      this.floater(slot.x, slot.y - 230, '✨ GOLDEN ×10 ✨', 34, '#ffd75d');
+      this.floater(slot.x, slot.y - 230, this.zh() ? '✨ 金色顾客 ×10 ✨' : '✨ GOLDEN ×10 ✨', 34, '#ffd75d');
       const sparkle = this.time.addEvent({
         delay: 380, loop: true,
         callback: () => {
@@ -540,6 +540,7 @@ export class CafeScene extends Phaser.Scene {
   }
 
   private zh(): boolean {
+    if (document.documentElement.lang.startsWith('zh')) return true;
     const hint = document.getElementById('tap-hint')?.textContent ?? '';
     return /[\u4e00-\u9fff]/.test(hint);
   }
@@ -592,7 +593,7 @@ export class CafeScene extends Phaser.Scene {
         changed = true;
         if (this.baselineDone && tierOf(level) > tierOf(prev) && level >= 5) {
           this.celebrate(
-            `${STATION_VISUAL[id].emoji} Lv.${level}`,
+            `${STATION_VISUAL[id].emoji} ${t('shop.level', { n: level })}`,
             this.zh() ? '摊位升级了！店面又大了一圈 🎉' : 'Stall upgraded — the café grew! 🎉',
           );
         }
@@ -660,8 +661,9 @@ export class CafeScene extends Phaser.Scene {
     const el = document.getElementById('event-timer');
     if (!el) return;
     this.partyPillEl = el;
+    // right/top 由 HUD layoutOverlays 锚定画布矩形, 这里不写死 stage 角落
     Object.assign(el.style, {
-      right: '8px', top: '8px', maxWidth: 'calc(100% - 16px)',
+      maxWidth: 'calc(100% - 16px)',
       boxSizing: 'border-box', whiteSpace: 'nowrap', overflow: 'hidden',
       textOverflow: 'ellipsis', fontSize: 'clamp(11px, 3.4vw, 13px)',
     });
@@ -877,17 +879,15 @@ export class CafeScene extends Phaser.Scene {
   // ---------- combo ----------
   private bumpCombo(hit: boolean): void {
     const prev = this.chain;
-    this.chain = hit ? this.chain + 1 : Math.max(0, this.chain - 2);
+    // 点非目标不扣 combo (与 sim 一致): 只有排队顾客带脉冲圈是可点目标
+    this.chain = hit ? this.chain + 1 : this.chain;
     if (hit && Math.floor(prev / TAP_RULES.comboRushAt) < Math.floor(this.chain / TAP_RULES.comboRushAt)) {
       this.startMiniRush();
     } else if (hit && Math.floor(this.chain) > 0 && Math.floor(this.chain) % 10 === 0
       && Math.floor(prev) % 10 !== 0) {
-      this.floater(W / 2, 262, `🔥 ${Math.floor(this.chain)} COMBO!`, 40, '#ffb347');
+      this.floater(W / 2, 262, this.zh() ? `🔥 ${Math.floor(this.chain)} 连击!` : `🔥 ${Math.floor(this.chain)} COMBO!`, 40, '#ffb347');
     }
-    if (!hit && prev >= 5) {
-      this.comboTxt.setColor('#ff9d8a');
-      this.time.delayedCall(350, () => this.drawCombo(true));
-    }
+    if (!hit) return; // miss 只走 missFeedback 引导, combo 显示不动
     this.drawCombo(true);
     if (hit) {
       this.tweens.killTweensOf(this.comboTxt);
@@ -906,8 +906,9 @@ export class CafeScene extends Phaser.Scene {
     const pct = Math.round(Math.min(this.chain, TAP_RULES.comboCapChain) * TAP_RULES.comboPerChain * 100);
     const size = Math.round(27 + Math.min(this.chain, TAP_RULES.comboCapChain) * 0.75);
     const color = this.chain >= 25 ? '#ffd75d' : this.chain >= 12 ? '#ffb347' : '#fff3d6';
-    if (force || this.comboTxt.text !== `🔥 ${n} COMBO +${pct}%`) {
-      this.comboTxt.setText(`🔥 ${n} COMBO +${pct}%`).setFontSize(size).setColor(color).setAlpha(1);
+    const comboText = this.zh() ? `🔥 ${n} 连击 +${pct}%` : `🔥 ${n} COMBO +${pct}%`;
+    if (force || this.comboTxt.text !== comboText) {
+      this.comboTxt.setText(comboText).setFontSize(size).setColor(color).setAlpha(1);
     }
     // 链条进度条（居中于 combo 大字下方）：满 25 触发 Rush
     const w = 230 * Math.min(1, this.chain / TAP_RULES.comboRushAt);
@@ -919,7 +920,7 @@ export class CafeScene extends Phaser.Scene {
   }
 
   private breakCombo(): void {
-    this.floater(W / 2, COMBO_Y - 18, 'combo 💨', 24, '#d8c8b0');
+    this.floater(W / 2, COMBO_Y - 18, this.zh() ? '连击断了 💨' : 'combo lost 💨', 24, '#d8c8b0');
     this.tweens.add({ targets: this.comboTxt, alpha: 0, y: COMBO_Y + 16, duration: 420,
       onComplete: () => { this.comboTxt.setY(COMBO_Y); this.chainShown = false; this.comboBar.clear(); } });
   }
@@ -929,7 +930,7 @@ export class CafeScene extends Phaser.Scene {
     this.tweens.add({ targets: this.miniRushOverlay, alpha: 0.2, duration: 350 });
     this.time.delayedCall(TAP_RULES.comboRushSec * 1000,
       () => this.tweens.add({ targets: this.miniRushOverlay, alpha: 0, duration: 700 }));
-    const banner = this.add.text(W / 2, H * 0.34, '🔥 RUSH ×3 🔥', {
+    const banner = this.add.text(W / 2, H * 0.34, this.zh() ? '🔥 高峰 ×3 🔥' : '🔥 RUSH ×3 🔥', {
       fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '64px',
       color: '#ffd75d', stroke: '#8a3b1a', strokeThickness: 8,
     }).setOrigin(0.5).setDepth(66).setScale(0.3).setAlpha(0);
@@ -1219,15 +1220,25 @@ export class CafeScene extends Phaser.Scene {
       g.lineStyle(5, 0xf5c542, 1);
       g.strokeRoundedRect(-stallW / 2 - 8, awnY - 34, stallW + 16, imgH + 62, 18);
     }
-    // 招牌：emoji + 等级，档越高招牌越大
+    // 招牌：emoji + 等级（按语言），挂柜台下方不遮挡摊位与相邻站点
     sign.setVisible(true)
-      .setText(`${STATION_VISUAL[id].emoji} Lv.${p.level}`)
-      .setFontSize(19 + tier * 3)
-      .setPosition(0, awnY - 20);
+      .setText(`${STATION_VISUAL[id].emoji} ${t('shop.level', { n: p.level })}`)
+      .setFontSize(17 + tier * 2)
+      .setPosition(0, 58);
   }
 
   private onFx(e: FxEvent): void {
     switch (e.type) {
+      case 'lang': {
+        this.decorStage = -1;
+        this.refreshDecor();
+        for (const [id, parts] of this.stationParts) {
+          if (parts.owned) this.drawStation(id as StationId, parts);
+        }
+        this.drawCombo(true);
+        this.renderPartyPill();
+        break;
+      }
       case 'tap': {
         const p = this.pendingTap && Date.now() - this.pendingTap.at < 600 ? this.pendingTap : null;
         this.pendingTap = null;
@@ -1256,7 +1267,7 @@ export class CafeScene extends Phaser.Scene {
         if (prev + 1 >= 5 && tierOf(prev + 1) > tierOf(prev)) {
           const id = e.stationId as StationId;
           this.celebrate(
-            `${STATION_VISUAL[id]?.emoji ?? '🏪'} Lv.${prev + 1}`,
+            `${STATION_VISUAL[id]?.emoji ?? '🏪'} ${t('shop.level', { n: prev + 1 })}`,
             this.zh() ? '摊位升级了！店面又大了一圈 🎉' : 'Stall upgraded — the café grew! 🎉',
           );
         }

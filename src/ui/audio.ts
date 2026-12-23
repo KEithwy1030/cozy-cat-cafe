@@ -37,19 +37,21 @@ let ctx: AudioContext | null = null;
 let master: GainNode | null = null;
 let musicBus: GainNode | null = null;
 let sfxBus: GainNode | null = null;
-let reverbSend: GainNode | null = null;
-let delaySend: GainNode | null = null;
+// 混响/延迟按总线分开：关音乐时音乐的混响尾巴也不能漏出来（反之亦然）
+let reverbSendMusic: GainNode | null = null;
+let delaySendMusic: GainNode | null = null;
+let reverbSendSfx: GainNode | null = null;
+let delaySendSfx: GainNode | null = null;
 let started = false;
 let armed = false;
-let muted = false;
+let sfxMuted = false;
+let musicMuted = false;
 let intensity = 0.15;      // 目标强度
 let intensityCur = 0.15;   // 平滑后的实际强度（每步向目标靠拢，防突变）
-const MUTE_KEY = 'cozy-cat-cafe:muted';
-
-try { muted = typeof localStorage !== 'undefined' && localStorage.getItem(MUTE_KEY) === '1'; } catch { /* 忽略 */ }
-
 export function isAudioReady(): boolean { return started && ctx !== null; }
-export function isMuted(): boolean { return muted; }
+export function isMuted(): boolean { return sfxMuted && musicMuted; }
+export function isSfxMuted(): boolean { return sfxMuted; }
+export function isMusicMuted(): boolean { return musicMuted; }
 
 /** 挂手势监听；首次交互后建上下文并开 BGM。可重复调用。 */
 export function initAudio(): void {
@@ -97,27 +99,32 @@ function start(): void {
   comp.connect(c.destination);
 
   master = c.createGain();
-  master.gain.value = muted ? 0 : 0.9;
+  master.gain.value = 0.9;
   master.connect(comp);
 
-  musicBus = c.createGain(); musicBus.gain.value = 0.5; musicBus.connect(master);
-  sfxBus = c.createGain(); sfxBus.gain.value = 0.9; sfxBus.connect(master);
+  musicBus = c.createGain(); musicBus.gain.value = musicMuted ? 0 : 0.5; musicBus.connect(master);
+  sfxBus = c.createGain(); sfxBus.gain.value = sfxMuted ? 0 : 0.9; sfxBus.connect(master);
 
-  // 混响（1.9s 暖尾）与延迟（附点八分，lo-fi 空间感）并联发送
-  const verb = c.createConvolver();
-  verb.buffer = makeImpulse(c, 1.9, 2.6);
-  const verbGain = c.createGain(); verbGain.gain.value = 0.55;
-  verb.connect(verbGain); verbGain.connect(master);
-  reverbSend = c.createGain(); reverbSend.gain.value = 1; reverbSend.connect(verb);
-
-  const delay = c.createDelay(1);
-  delay.delayTime.value = (60 / BPM) * 0.75;
-  const fb = c.createGain(); fb.gain.value = 0.32;
-  const fbFilter = c.createBiquadFilter(); fbFilter.type = 'lowpass'; fbFilter.frequency.value = 1800;
-  const delayGain = c.createGain(); delayGain.gain.value = 0.35;
-  delay.connect(fbFilter); fbFilter.connect(fb); fb.connect(delay);
-  delay.connect(delayGain); delayGain.connect(master); delayGain.connect(verb);
-  delaySend = c.createGain(); delaySend.gain.value = 1; delaySend.connect(delay);
+  // 混响（1.9s 暖尾）与延迟（附点八分）按音乐/音效各一份，
+  // 返回增益挂各自总线：关哪条，哪条的尾巴一起消失。
+  const mkFx = (bus: GainNode) => {
+    const verb = c.createConvolver();
+    verb.buffer = makeImpulse(c, 1.9, 2.6);
+    const verbGain = c.createGain(); verbGain.gain.value = 0.55;
+    verb.connect(verbGain); verbGain.connect(bus);
+    const reverbSend = c.createGain(); reverbSend.gain.value = 1; reverbSend.connect(verb);
+    const delay = c.createDelay(1);
+    delay.delayTime.value = (60 / BPM) * 0.75;
+    const fb = c.createGain(); fb.gain.value = 0.32;
+    const fbFilter = c.createBiquadFilter(); fbFilter.type = 'lowpass'; fbFilter.frequency.value = 1800;
+    const delayGain = c.createGain(); delayGain.gain.value = 0.35;
+    delay.connect(fbFilter); fbFilter.connect(fb); fb.connect(delay);
+    delay.connect(delayGain); delayGain.connect(bus); delayGain.connect(verb);
+    const delaySend = c.createGain(); delaySend.gain.value = 1; delaySend.connect(delay);
+    return { reverbSend, delaySend };
+  };
+  ({ reverbSend: reverbSendMusic, delaySend: delaySendMusic } = mkFx(musicBus));
+  ({ reverbSend: reverbSendSfx, delaySend: delaySendSfx } = mkFx(sfxBus));
 
   started = true;
   void c.resume();
@@ -127,18 +134,30 @@ function start(): void {
   document.addEventListener('visibilitychange', () => {
     if (!ctx) return;
     if (document.hidden) void ctx.suspend();
-    else if (!muted) void ctx.resume();
+    else void ctx.resume(); // 两条总线增益各自决定出不出声
   });
 }
 
+function applyBusGain(bus: GainNode | null, on: number, off: boolean): void {
+  if (!ctx || !bus) return;
+  bus.gain.cancelScheduledValues(ctx.currentTime);
+  bus.gain.setTargetAtTime(off ? 0 : on, ctx.currentTime, 0.05);
+  if (!off) void ctx.resume();
+}
+/** 音效开关：只关音效总线，音乐照常。 */
+export function setSfxMuted(m: boolean): void {
+  sfxMuted = m;
+  applyBusGain(sfxBus, 0.9, m);
+}
+/** 音乐开关：只关音乐总线（含垫子/黑胶/混响尾巴），音效照常。 */
+export function setMusicMuted(m: boolean): void {
+  musicMuted = m;
+  applyBusGain(musicBus, 0.5, m);
+}
+/** 兼容旧调用：两个一起关/开。 */
 export function setMuted(m: boolean): void {
-  muted = m;
-  try { localStorage.setItem(MUTE_KEY, m ? '1' : '0'); } catch { /* 忽略 */ }
-  if (ctx && master) {
-    master.gain.cancelScheduledValues(ctx.currentTime);
-    master.gain.setTargetAtTime(m ? 0 : 0.9, ctx.currentTime, 0.06);
-    if (!m) void ctx.resume();
-  }
+  setSfxMuted(m);
+  setMusicMuted(m);
 }
 
 /** 0=刚开店（只有垫子+底噪），1=收入爆发（全乐队）。建议按 log10(每秒收入) 映射后传入。 */
@@ -209,6 +228,8 @@ function tone(o: ToneOpts): void {
   const pan = c.createStereoPanner();
   pan.pan.value = o.pan ?? rand(-0.25, 0.25);
   g.connect(pan); pan.connect(bus ?? master);
+  const reverbSend = o.bus === 'music' ? reverbSendMusic : reverbSendSfx;
+  const delaySend = o.bus === 'music' ? delaySendMusic : delaySendSfx;
   if (o.verb && reverbSend) {
     const s = c.createGain(); s.gain.value = o.verb; g.connect(s); s.connect(reverbSend);
   }
@@ -296,7 +317,7 @@ function startScheduler(): void {
   if (!ctx) return;
   nextStepTime = ctx.currentTime + 0.1;
   window.setInterval(() => {
-    if (!ctx || ctx.state !== 'running') return;
+    if (!ctx || ctx.state !== 'running' || musicMuted) { nextStepTime = ctx ? ctx.currentTime + 0.1 : 0; return; }
     while (nextStepTime < ctx.currentTime + 0.28) {
       scheduleStep(stepIdx, nextStepTime - ctx.currentTime);
       // 摇摆：奇数八分推迟 12%
@@ -424,13 +445,13 @@ function meow(delay = 0, gain = 0.14): void {
   lp.connect(g);
   const pan = c.createStereoPanner(); pan.pan.value = rand(-0.3, 0.3);
   g.connect(pan); pan.connect(sfxBus);
-  if (reverbSend) { const s = c.createGain(); s.gain.value = 0.35; g.connect(s); s.connect(reverbSend); }
+  if (reverbSendSfx) { const s = c.createGain(); s.gain.value = 0.35; g.connect(s); s.connect(reverbSendSfx); }
   osc.start(t0); vib.start(t0);
   osc.stop(t0 + dur + 0.05); vib.stop(t0 + dur + 0.05);
 }
 
 export function playSfx(name: SfxName | string): void {
-  if (!started || !ctx || muted) return;
+  if (!started || !ctx || sfxMuted) return;
   const now = performance.now();
   const minGap = name === 'tap' || name === 'coin' ? 35 : 90;
   if (now - (lastPlayed.get(name) ?? 0) < minGap) return;
