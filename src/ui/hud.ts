@@ -110,6 +110,9 @@ export class Hud {
       if (this.modalIsStory && e.key === 'Escape') this.closeModal(false);
     });
     $('boost-bar').style.display = 'none'; // 首帧 render 前先藏，防广告按钮闪现首屏
+    const note = document.createElement('div');
+    note.id = 'boost-note'; note.style.display = 'none';
+    $('boost-bar').append(note);
     this.refreshStaticText();
   }
 
@@ -178,9 +181,18 @@ export class Hud {
     // 广告/激励按钮首局隐藏：雇到第一个店员才出现并轻提示用途（延迟避开入职 toast）
     const unlocked = adsUnlocked(v.stations);
     if (unlocked !== this.adsShown) {
-      $('boost-bar').style.display = unlocked ? '' : 'none';
-      if (unlocked && this.adsShown === false)
-        setTimeout(() => this.toast(t('ads.unlock.toast')), 2700);
+      const bar = $('boost-bar');
+      bar.style.display = unlocked ? '' : 'none';
+      if (unlocked && this.adsShown === false) {
+        // 雇到第一只猫才从左上角滑入（小尺寸不挡画面中央），首次出现带一句说明
+        bar.classList.remove('boost-in'); void bar.offsetWidth; bar.classList.add('boost-in');
+        const note = document.getElementById('boost-note');
+        if (note) {
+          note.textContent = t('ads.unlock.toast');
+          note.style.display = '';
+          setTimeout(() => { note.style.display = 'none'; }, 8000);
+        }
+      }
       this.adsShown = unlocked;
     }
 
@@ -216,15 +228,24 @@ export class Hud {
           + (s.output > 0 ? t('shop.output', { n: fmtRate(s.output) }) : t('shop.needsManager'))
           + (s.specNameKey ? ` · ⭐ ${t(s.specNameKey)}` : s.specPending ? ` · ✨ ${t('spec.ready')}` : '')
         : t(s.unlocked ? 'shop.notOwned' : 'shop.locked');
-      els.buy.textContent = `🪙 ${fmt(s.cost)}`;
-      els.buy.disabled = !s.unlocked || v.coins < s.cost;
+      // 三态一眼分清：可买=正常色+「可买」小字（非目标也一样，不装灰）；
+      // 买不起但能攒=暖色+「攒钱中·还差X」；真正不可用（未解锁/没开站）才灰。
+      const setBtn = (btn: HTMLButtonElement, main: string, sub: string, state: string) => {
+        btn.innerHTML = `<span>${main}</span><small>${sub}</small>`;
+        btn.classList.remove('can-buy', 'saving', 'unavailable');
+        btn.classList.add(state);
+      };
+      if (!s.unlocked) { els.buy.disabled = true; setBtn(els.buy, `🪙 ${fmt(s.cost)}`, t('shop.lockedBtn'), 'unavailable'); }
+      else if (v.coins < s.cost) { els.buy.disabled = true; setBtn(els.buy, `🪙 ${fmt(s.cost)}`, t('shop.saving', { n: fmt(s.cost - v.coins) }), 'saving'); }
+      else { els.buy.disabled = false; setBtn(els.buy, `🪙 ${fmt(s.cost)}`, t('shop.canBuy'), 'can-buy'); }
       if (s.manager) {
         els.hire.textContent = t('shop.managed');
         els.hire.className = 'hire-btn done'; els.hire.disabled = true;
       } else {
-        els.hire.textContent = `🐾 ${t('shop.hire')} · ${fmt(s.managerCost)}`;
         els.hire.className = 'hire-btn';
-        els.hire.disabled = s.level === 0 || v.coins < s.managerCost;
+        if (s.level === 0) { els.hire.disabled = true; setBtn(els.hire, `🐾 ${t('shop.hire')} · ${fmt(s.managerCost)}`, t('shop.needStation'), 'unavailable'); }
+        else if (v.coins < s.managerCost) { els.hire.disabled = true; setBtn(els.hire, `🐾 ${t('shop.hire')} · ${fmt(s.managerCost)}`, t('shop.saving', { n: fmt(s.managerCost - v.coins) }), 'saving'); }
+        else { els.hire.disabled = false; setBtn(els.hire, `🐾 ${t('shop.hire')} · ${fmt(s.managerCost)}`, t('shop.canBuy'), 'can-buy'); }
       }
     }
     this.lastView = v;
@@ -243,7 +264,7 @@ export class Hud {
     page.innerHTML = '';
     // 发光硬门：目标未达成（攒站/雇猫阶段）升级键一律降级，绝不先亮诱导花掉攒站钱。
     // 现算目标阶段，不吃 renderGoal 的旧值（renderPages 每秒才跑一次）。
-    const saving = this.computeGoal(v).index <= 4;
+    const savingGoal = this.computeGoal(v).index <= 4; // 攒站/雇猫/扩站期（目标 1-5/6）
     for (const u of v.upgrades) {
       // 改道项硬门：没做过前期二选一前不显示（没见过金爪/快手就冒出改道只会让人懵）；
       // 已选路线后也只显示改去另一条的那一项。
@@ -255,10 +276,34 @@ export class Hud {
       card.innerHTML = `<h3>${nm === u.nameKey ? u.fallbackName : nm}</h3><p>${ds === u.descKey ? '' : ds}</p>`;
       const btn = document.createElement('button');
       btn.className = 'big-btn';
-      btn.textContent = u.owned ? `✓ ${t('upgrade.owned')}` : `🪙 ${fmt(u.cost)}`;
       btn.disabled = u.owned || v.coins < u.cost;
-      if (saving && !u.owned) { btn.classList.add('muted'); card.classList.add('muted'); }
-      btn.addEventListener('click', () => this.cb.onUpgrade(u.id));
+      if (u.owned) btn.textContent = `✓ ${t('upgrade.owned')}`;
+      else if (v.coins < u.cost) {
+        btn.classList.add('saving');
+        btn.innerHTML = `<span>🪙 ${fmt(u.cost)}</span><small>${t('shop.saving', { n: fmt(u.cost - v.coins) })}</small>`;
+      } else {
+        btn.classList.add('can-buy');
+        btn.innerHTML = `<span>🪙 ${fmt(u.cost)}</span><small>${t('shop.canBuy')}</small>`;
+      }
+      if (savingGoal && !u.owned) { btn.classList.add('muted'); card.classList.add('muted'); }
+      btn.addEventListener('click', async () => {
+        // 攒站期 muted 升级二次确认：150 敏捷猫爪与雇猫同价，误点花掉
+        // 目标钱会把躺赚再推迟几分钟；默认项是「先攒目标」。
+        if (savingGoal && !u.owned) {
+          const zh = /目标/.test(t('goal.label', { n: 1, total: 6 }));
+          const ok = await this.modal({
+            icon: '🎯',
+            title: zh ? '先攒目标钱？' : 'Save for your goal first?',
+            body: zh
+              ? `这 ${fmt(u.cost)} 金币正是攒雇猫/开新站的钱，花掉会推迟目标。确定要先买这个升级吗？`
+              : `These ${fmt(u.cost)} coins are your goal savings for hiring a cat / opening a station. Buy this upgrade first anyway?`,
+            primary: zh ? '还是买升级' : 'Buy upgrade anyway',
+            secondary: zh ? '先攒目标' : 'Keep saving',
+          });
+          if (!ok) return;
+        }
+        this.cb.onUpgrade(u.id);
+      });
       card.append(btn);
       page.append(card);
     }
@@ -367,14 +412,14 @@ export class Hud {
       .goal-target{outline:3px dashed var(--gold)!important;outline-offset:2px;
         opacity:1!important;filter:none!important}
       .goal-target::before{content:'🎯 '}
-      #tutorial-bubble{position:fixed;z-index:70;display:none;max-width:min(252px,74vw);
-        background:var(--ink);color:var(--cream);font-weight:800;font-size:13.5px;line-height:1.35;
-        border-radius:14px;padding:8px 12px;pointer-events:none;
+      #tutorial-bubble{position:fixed;z-index:70;display:none;max-width:min(230px,62vw);
+        background:rgba(74,50,32,.92);color:var(--cream);font-weight:800;font-size:12.5px;line-height:1.3;
+        border-radius:999px;padding:6px 12px;pointer-events:none;
         box-shadow:0 8px 22px rgba(74,50,32,.4);transition:opacity .6s}
       #tutorial-bubble.on{display:block;animation:bubbleBob 1.15s ease-in-out infinite}
       /* 首目标完成后：缩小、停跳、移边、久留淡出，不常驻遮画面中央顾客 */
-      #tutorial-bubble.compact{font-size:12px;padding:6px 10px;border-radius:11px;
-        max-width:min(212px,64vw);opacity:.94;animation:none}
+      #tutorial-bubble.compact{font-size:12.5px;padding:6px 12px;border-radius:999px;
+        max-width:min(230px,62vw);opacity:.96;animation:none}
       #tutorial-bubble.compact.faded{opacity:.58}
       #tutorial-bubble.edge::after{display:none}
       #tutorial-bubble::after{content:'';position:absolute;left:var(--arrow-x,50%);bottom:-7px;
@@ -425,8 +470,9 @@ export class Hud {
         return document.querySelector<HTMLElement>('.tab[data-tab="shop"]');
       return el ?? null;
     };
-    // 1 点柜台赚第一笔
-    if (v.clicks < 1) return {
+    // 1 点柜台赚第一笔：miss 不推进（sim 已不计 clicks；这里再加金币硬门，
+    // 老存档 clicks>0 但一分没赚到也停在 1/6，不弹目标完成）
+    if (v.clicks < 1 || (v.coins <= 0 && v.totalEarned <= 0)) return {
       index: 0, id: 'tap', title: t('goal.tap.title'), reward: t('goal.tap.reward'),
       frac: 0, progress: t('goal.progressCount', { cur: 0, target: 1 }), ready: false,
       tutorialKey: 'tutorial.tap', target: $('tap-zone'),
@@ -558,15 +604,9 @@ export class Hud {
     if (this.glowEl && this.glowEl !== glow) this.glowEl.classList.remove('goal-glow');
     glow?.classList.add('goal-glow');
     this.glowEl = glow;
-    const advance = new Set<HTMLElement>(g.advanceTargets ?? []);
-    if (g.purchaseTarget) advance.add(g.purchaseTarget);
     for (const els of this.stationEls.values())
-      for (const btn of [els.buy, els.hire]) {
+      for (const btn of [els.buy, els.hire])
         btn.classList.toggle('goal-target', btn === g.purchaseTarget && g.index <= 4);
-        btn.classList.toggle('muted',
-          g.index <= 4 && !btn.classList.contains('done') && btn !== glow
-          && !(advance.has(btn) && !g.ready));
-      }
     // 底部提示与教学气泡只留一处：首目标（点顾客）完成后底部提示永久退场，
     // 指路由目标条+小气泡承担，不再上下重复同一句话。
     const tapHint = document.getElementById('tap-hint');
@@ -606,8 +646,8 @@ export class Hud {
     if (!show || !g.target || !g.tutorialKey) { bubble.classList.remove('on'); return; }
     // 首目标（点顾客）完成后自动缩小+移边+淡出：攒钱气泡贴舞台左下角，
     // 不再常驻画面中央遮顾客；同一阶段停留 8 秒后进一步变淡，ready 时恢复醒目。
-    const compact = g.index >= 1;
-    const edge = compact && g.target.id === 'tap-zone';
+    const compact = true; // 第一眼先看到猫：气泡从首屏起就是小药丸，不放大挡人
+    const edge = g.target.id === 'tap-zone';
     const key = `${g.id}:${g.tutorialKey}:${g.ready}`;
     if (key !== this.bubbleKey) { this.bubbleKey = key; this.bubbleSince = performance.now(); }
     bubble.classList.toggle('compact', compact);
@@ -619,10 +659,13 @@ export class Hud {
     const r = g.target.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) { bubble.classList.remove('on'); return; }
     if (edge) {
+      // 舞台左上角边缘（顾客在画面中下部）；广告小按钮在场时让到它下方，仍贴左边缘
       const stage = $('stage').getBoundingClientRect();
+      const boost = $('boost-bar');
+      const boostH = boost.style.display !== 'none' ? boost.offsetHeight + 14 : 0;
       bubble.classList.remove('below');
       bubble.style.left = `${stage.left + 8}px`;
-      bubble.style.top = `${stage.bottom - bubble.offsetHeight - 8}px`;
+      bubble.style.top = `${stage.top + 8 + boostH}px`;
       return;
     }
     // 点按区很大：锚点取柜台中部；按钮锚点取其顶边中心
@@ -760,19 +803,34 @@ export class Hud {
     const wrap = $('choice-cards');
     wrap.innerHTML = '';
     return new Promise((resolve) => {
+      let picked = false;
       for (const o of opts.options) {
         const card = document.createElement('button');
+        card.type = 'button';
         card.className = 'choice-card';
         card.dataset.choiceId = o.id;
         card.innerHTML = `<div class="c-ico">${o.icon}</div>`
           + (o.tag ? `<div class="c-tag">${o.tag}</div>` : '')
-          + `<h3></h3><p></p>`;
+          + `<h3></h3><p></p><div class="c-tap"></div>`;
         card.querySelector('h3')!.textContent = o.name;
         card.querySelector('p')!.textContent = o.desc;
-        card.addEventListener('click', () => {
-          $('choice-overlay').classList.remove('on');
-          resolve(o.id);
-        });
+        const tapHint = this.t('choice.tapCard');
+        card.querySelector('.c-tap')!.textContent = tapHint === 'choice.tapCard' ? '👆 Tap the whole card' : tapHint;
+        const pick = () => {
+          if (picked) return;
+          picked = true;
+          // 即时反馈：整卡变金框放大+✓，停 380ms 让玩家看见选上了，再关弹窗
+          card.classList.add('picked');
+          const pickedText = this.t('choice.picked');
+          card.querySelector('.c-tap')!.textContent = pickedText === 'choice.picked' ? '✓ Picked!' : pickedText;
+          wrap.querySelectorAll<HTMLButtonElement>('.choice-card').forEach((c) => {
+            if (c !== card) c.classList.add('dimmed');
+            c.disabled = true;
+          });
+          setTimeout(() => { $('choice-overlay').classList.remove('on'); resolve(o.id); }, 380);
+        };
+        card.addEventListener('pointerdown', pick); // 按下即选，不等 click（防点两次没反应）
+        card.addEventListener('click', pick); // 键盘 Enter 等无 pointerdown 的路径
         wrap.append(card);
       }
       $('choice-overlay').classList.add('on');

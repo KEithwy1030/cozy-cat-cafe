@@ -265,7 +265,7 @@ export class CafeScene extends Phaser.Scene {
     img.setTint(golden ? 0xffd75d : GUEST_TINTS[n % GUEST_TINTS.length]);
     // 顾客装扮盖住素材自带的围裙：彩色毛衣 + 帽子 + 挎包，和店员一眼分开
     const gear = this.customerGear(n, golden);
-    const bubble = this.add.container(56, -196);
+    const bubble = this.add.container(72, -210);
     const bg = this.add.graphics();
     bg.fillStyle(0xffffff, 0.95); bg.fillRoundedRect(-27, -25, 54, 46, 15);
     bg.fillTriangle(-6, 20, 8, 20, 0, 34);
@@ -743,7 +743,7 @@ export class CafeScene extends Phaser.Scene {
     const briefcase = this.add.text(74, -58, '🧳', { fontSize: '46px' }).setOrigin(0.5);
     this.tweens.add({ targets: img, y: -106, duration: 540, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
     // 头顶气泡：进度 + 倒计时 + 赏金，一眼看清紧张在哪
-    const bubble = this.add.container(-8, -268);
+    const bubble = this.add.container(-8, -284);
     const bg = this.add.graphics();
     bg.fillStyle(0xfff8ee, 0.98); bg.fillRoundedRect(-112, -62, 224, 124, 22);
     bg.lineStyle(5, 0xf5c542, 1); bg.strokeRoundedRect(-112, -62, 224, 124, 22);

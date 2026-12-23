@@ -63,6 +63,9 @@ function takeTapVerdict(now: number = Date.now()): TapVerdict | null {
 }
 
 
+// Fix-J 路线再平衡：首猫提前+点按爬坡后 click 路线跑飞（5 种子中位 spread 2.36），
+// 故 event/auto 专属杠杆（派对频率/附赠、专精、天赋、店员客流）上调、click 后期
+// 专精/天赋下调，早期点按手感（base/combo/crit/金色）不动。目标 spread<1.6。
 export const BALANCE = {
   costGrowth: 1.15,
   milestoneLevels: [10, 25, 50, 100],
@@ -85,11 +88,12 @@ export const BALANCE = {
    *  resetting below that wastes the run (+10%/star). */
   prestigeRecommendedStars: 20,
   // The countdown pill is a promise: when it ends the Cat Party starts
-  // (15s, all income x3). First party at 70s lands in the second minute,
-  // right after the first big order, so minute two has a climax.
-  eventIntervalMinSec: 135,
-  eventIntervalMaxSec: 165,
-  firstEventAtSec: 70,
+  // (15s, all income x3). First party at 60s lands right at the one-minute mark,
+  // right after the first big order, so the hire-the-cat saving stretch
+  // gets its x3 climax instead of grinding (Fix-J: first cat inside 90s).
+  eventIntervalMinSec: 115,
+  eventIntervalMaxSec: 145,
+  firstEventAtSec: 60,
   rushMultiplier: 3,
   rushDurationSec: 15,
   goldenPawMultiplier: 10,
@@ -108,15 +112,15 @@ export const BALANCE = {
    *  are a real trade-off; route bots verify no route wins by >2x. */
   specUnlockOwned: 25,
   specDoubleMultiplier: 1.7,
-  specClickFeedSec: 0.6,
+  specClickFeedSec: 0.55,
   specRushSurgeMultiplier: 5,
-  specCritLinkSec: 12,
-  specVipLinkSec: 380,
-  specOfflineOnlineMultiplier: 1.25,
-  specOfflineExtraMultiplier: 4,
-  specPawSurgeMultiplier: 22,
-  specManagerSynergyPerManager: 0.15,
-  specManualMasterMultiplier: 5,
+  specCritLinkSec: 9,
+  specVipLinkSec: 520,
+  specOfflineOnlineMultiplier: 1.35,
+  specOfflineExtraMultiplier: 5,
+  specPawSurgeMultiplier: 30,
+  specManagerSynergyPerManager: 0.20,
+  specManualMasterMultiplier: 4.5,
   specStarResonancePerStar: 0.02,
   specStarResonanceCap: 1,
   /** Manager guest service (the idle flip): once any cat manager is hired,
@@ -126,13 +130,13 @@ export const BALANCE = {
    *  first hire auto income lands at ~2-3x a normal tapping rate, while
    *  late game (station output already dwarfs tapping) the pool is a
    *  bounded bonus that cannot blow up route spread or prestige pacing. */
-  managerGuestShare: 3.0,
+  managerGuestShare: 3.2,
   managerGuestFadeRaw: 25,
   /** Early path (picked right after the first station, re-picked free on
    *  prestige, switchable mid-run for coins): Golden Claw doubles tap crit
    *  damage; Quick Paws speeds manager guest service and lets unmanaged
    *  stations self-serve at this fraction. Mechanism, not percentages. */
-  earlyGoldenCritMultiplier: 2,
+  earlyGoldenCritMultiplier: 1.6,
   earlyQuickGuestMultiplier: 1.6,
   earlyQuickSelfServe: 0.2,
   /** Mid-run path switch cost: max(this, 25% of coins on hand) — it hurts. */
@@ -141,7 +145,9 @@ export const BALANCE = {
 } as const;
 
 export const STATIONS: StationDef[] = [
-  { id: 'milkSaucer', name: 'Milk Saucer', nameKey: 'station.milkSaucer.name', descKey: 'station.milkSaucer.desc', baseCost: 15, baseOutput: 1, managerCost: 300, managerNameKey: 'manager.milkSaucer.name' },
+  // 首店员 150（非 20x 的 300）：盲测攒 300 段最磨、躺赚 3 分钟太晚；
+  // 150 = 意式 100 后再攒一小段，陌生人约 90 秒内雇到第一只猫。
+  { id: 'milkSaucer', name: 'Milk Saucer', nameKey: 'station.milkSaucer.name', descKey: 'station.milkSaucer.desc', baseCost: 15, baseOutput: 1, managerCost: 150, managerNameKey: 'manager.milkSaucer.name' },
   { id: 'espresso', name: 'Espresso', nameKey: 'station.espresso.name', descKey: 'station.espresso.desc', baseCost: 100, baseOutput: 5, managerCost: 2000, managerNameKey: 'manager.espresso.name' },
   { id: 'croissantOven', name: 'Croissant Oven', nameKey: 'station.croissantOven.name', descKey: 'station.croissantOven.desc', baseCost: 600, baseOutput: 25, managerCost: 12000, managerNameKey: 'manager.croissantOven.name' },
   { id: 'cakeStand', name: 'Cake Stand', nameKey: 'station.cakeStand.name', descKey: 'station.cakeStand.desc', baseCost: 3600, baseOutput: 120, managerCost: 72000, managerNameKey: 'manager.cakeStand.name' },
@@ -181,14 +187,14 @@ export const UPGRADES: UpgradeDef[] = [
   // so serving guests stays relevant after stations take over.
   { id: 'swiftPaws', kind: 'click', name: 'Swift Paws', nameKey: 'upgrade.swiftPaws.name', descKey: 'upgrade.swiftPaws.desc', cost: 150, multiplier: 2 },
   { id: 'latteArt', kind: 'click', name: 'Latte Art', nameKey: 'upgrade.latteArt.name', descKey: 'upgrade.latteArt.desc', cost: 2500, multiplier: 2 },
-  { id: 'doubleShotService', kind: 'click', name: 'Double-Shot Service', nameKey: 'upgrade.doubleShotService.name', descKey: 'upgrade.doubleShotService.desc', cost: 30000, multiplier: 2, clickCpsPct: 0.005 },
-  { id: 'goldenTray', kind: 'click', name: 'Golden Tray', nameKey: 'upgrade.goldenTray.name', descKey: 'upgrade.goldenTray.desc', cost: 400000, multiplier: 2, clickCpsPct: 0.01 },
-  { id: 'celebrityBarista', kind: 'click', name: 'Celebrity Barista', nameKey: 'upgrade.celebrityBarista.name', descKey: 'upgrade.celebrityBarista.desc', cost: 5000000, multiplier: 2, clickCpsPct: 0.015 },
-  { id: 'legendaryHost', kind: 'click', name: 'Legendary Host', nameKey: 'upgrade.legendaryHost.name', descKey: 'upgrade.legendaryHost.desc', cost: 60000000, multiplier: 3, clickCpsPct: 0.025 },
+  { id: 'doubleShotService', kind: 'click', name: 'Double-Shot Service', nameKey: 'upgrade.doubleShotService.name', descKey: 'upgrade.doubleShotService.desc', cost: 30000, multiplier: 2, clickCpsPct: 0.004 },
+  { id: 'goldenTray', kind: 'click', name: 'Golden Tray', nameKey: 'upgrade.goldenTray.name', descKey: 'upgrade.goldenTray.desc', cost: 400000, multiplier: 2, clickCpsPct: 0.008 },
+  { id: 'celebrityBarista', kind: 'click', name: 'Celebrity Barista', nameKey: 'upgrade.celebrityBarista.name', descKey: 'upgrade.celebrityBarista.desc', cost: 5000000, multiplier: 2, clickCpsPct: 0.012 },
+  { id: 'legendaryHost', kind: 'click', name: 'Legendary Host', nameKey: 'upgrade.legendaryHost.name', descKey: 'upgrade.legendaryHost.desc', cost: 60000000, multiplier: 3, clickCpsPct: 0.02 },
   // Event line: effects keyed by id in the helpers below.
-  { id: 'rushHourPlus', kind: 'event', name: 'Rush Hour+', nameKey: 'upgrade.rushHourPlus.name', descKey: 'upgrade.rushHourPlus.desc', cost: 150000, multiplier: 4 / 3 },
-  { id: 'vipMagnet', kind: 'event', name: 'VIP Magnet', nameKey: 'upgrade.vipMagnet.name', descKey: 'upgrade.vipMagnet.desc', cost: 2000000, multiplier: 2 },
-  { id: 'goldenPawPlus', kind: 'event', name: 'Golden Paw+', nameKey: 'upgrade.goldenPawPlus.name', descKey: 'upgrade.goldenPawPlus.desc', cost: 40000000, multiplier: 1.5 },
+  { id: 'rushHourPlus', kind: 'event', name: 'Rush Hour+', nameKey: 'upgrade.rushHourPlus.name', descKey: 'upgrade.rushHourPlus.desc', cost: 90000, multiplier: 4 / 3 },
+  { id: 'vipMagnet', kind: 'event', name: 'VIP Magnet', nameKey: 'upgrade.vipMagnet.name', descKey: 'upgrade.vipMagnet.desc', cost: 1200000, multiplier: 2 },
+  { id: 'goldenPawPlus', kind: 'event', name: 'Golden Paw+', nameKey: 'upgrade.goldenPawPlus.name', descKey: 'upgrade.goldenPawPlus.desc', cost: 24000000, multiplier: 1.5 },
   // Path switches: shown only for the path you did NOT pick; buyUpgrade
   // intercepts these ids and charges earlyPathSwitchCost instead of `cost`
   // (sentinel keeps greedy/random bots from flip-flopping paths).
@@ -310,11 +316,11 @@ export const TENSION = {
   bigOrderBountySec: 20,
   bigOrderBountyNextFrac: 0.5,
   bigOrderBountyNextCapFrac: 0.6,
-  bigOrderBaseTarget: 20,
+  bigOrderBaseTarget: 15, // Fix-J: 20 在 30 秒内对陌生人太紧，大单赏金是开意式的跳板
   bigOrderTargetPerManager: 3,
   bigOrderTargetCap: 40,
   partyDurationSec: 15,
-  partyBonusChance: 0.25,
+  partyBonusChance: 0.40,
 } as const;
 
 export interface BigOrder {
@@ -689,7 +695,7 @@ export function chooseTalent(state: GameState, talentId: string): BuyResult {
 export function frenzyMultiplier(state: GameState): number {
   const stacks = talentCount(state, 'tapFrenzy');
   if (!stacks) return 1;
-  return 1 + 0.006 * stacks * Math.min(state.tapFrenzy, 60);
+  return 1 + 0.0055 * stacks * Math.min(state.tapFrenzy, 60);
 }
 
 export function prestigeMultiplier(state: GameState): number {
@@ -752,8 +758,8 @@ export function stationRawOutput(state: GameState, id: StationId, calm = false):
     default: break; // clickFeed / critLink / vipLink / manualMaster pay via actions
   }
   if (st.manager) {
-    mult *= 1 + 0.26 * talentCount(state, 'catTraining');
-    mult *= 1 + 0.08 * talentCount(state, 'nightShift');
+    mult *= 1 + 0.32 * talentCount(state, 'catTraining');
+    mult *= 1 + 0.12 * talentCount(state, 'nightShift');
   }
   return st.owned * def.baseOutput * mult;
 }
@@ -766,7 +772,7 @@ export function potentialCps(state: GameState): number {
 /** Fraction of an unmanaged station that earns on its own: Self-Service
  *  talent stacks, or the Quick Paws early path, whichever is larger. */
 export function unmanagedFraction(state: GameState): number {
-  const selfService = Math.min(0.6, 0.15 * talentCount(state, 'selfService'));
+  const selfService = Math.min(0.65, 0.17 * talentCount(state, 'selfService'));
   const quick = earlyPath(state) === 'quickPaws' ? BALANCE.earlyQuickSelfServe : 0;
   return Math.max(selfService, quick);
 }
@@ -804,7 +810,12 @@ export function clickValueBase(
   const potential = calm
     ? STATIONS.reduce((sum, s) => sum + stationRawOutput(state, s.id, true), 0)
     : potentialCps(state);
-  const raw = flat + potential * cpsPct;
+  // 点按随开站数爬坡：每多开一种站点 +1（开意式后点一下 +2 起、开牛角 +3…），
+  // 攒雇猫钱段不再几十下 +1。加成不吃点按升级倍率，避免 click 路线跑飞
+  // （三路线 spread 须 <1.6，平衡 bot 验证）。
+  const stationTypes = STATIONS.filter((s) => state.stations[s.id].owned > 0).length;
+  const stationBonus = Math.max(0, stationTypes - 1) * BALANCE.clickBase;
+  const raw = flat + stationBonus + potential * cpsPct;
   return raw * prestigeMultiplier(state) * globalMultiplier(state)
     * (includeAd ? adMultiplier(state) : 1)
     * (includeFrenzy ? frenzyMultiplier(state) : 1);
@@ -978,8 +989,9 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
     const verdict = takeTapVerdict();
     const hit = verdict ? verdict.hit : true;
     if (!hit) {
+      // miss 不计 totalClicks：目标 1/6 以 clicks 判定，点空不推进目标、
+      // 不弹目标完成（金币 0 时尤其）；成就 clicks 同样只数真服务。
       state.tapCombo = Math.max(0, state.tapCombo - 2);
-      state.totalClicks += 1;
       publishBoard(state);
       return { gained: 0, kind: 'serve', blocked: false, crit: false, combo: false };
     }
@@ -1002,7 +1014,7 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
     }
     const comboMult = 1 + Math.min(state.tapCombo, TAP_RULES.comboCapChain) * TAP_RULES.comboPerChain;
     const critChance = Math.min(0.5,
-      BALANCE.clickCritChance + 0.04 * talentCount(state, 'heavyPaws'));
+      BALANCE.clickCritChance + 0.025 * talentCount(state, 'heavyPaws'));
     const crit = rng() < critChance;
     const critMult = BALANCE.clickCritMultiplier
       * (earlyPath(state) === 'goldenClaw' ? BALANCE.earlyGoldenCritMultiplier : 1);
@@ -1019,8 +1031,8 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
     const comboStacks = talentCount(state, 'comboClaws');
     if (serveNo % TAP_RULES.comboRushAt === 0 && comboStacks > 0) {
       combo = true;
-      amount += value * 6 * comboStacks
-        + potentialCps(state) * 0.8 * comboStacks
+      amount += value * 5 * comboStacks
+        + potentialCps(state) * 0.55 * comboStacks
           * baseMultiplier(state) * rushMultiplier(state);
     }
     // Specialization links: Warm Refill pays per tap, Golden Crust per crit.
@@ -1067,10 +1079,10 @@ function fireEvent(state: GameState, rng: () => number, nowEpochMs: number): { e
   // Longer Parties extends the party a little, capped: uncapped stacking
   // made the event route live in a permanent x4 (balance bot, 4.4x spread).
   const partyDur = (hasUpgrade(state, 'rushHourPlus') ? 20 : TENSION.partyDurationSec)
-    + Math.min(9, 3 * talentCount(state, 'longEvents'));
+    + Math.min(12, 4 * talentCount(state, 'longEvents'));
   tensionOf(state).partyUntilSec = state.timeSec + partyDur;
   state.rushUntilSec = Math.max(state.rushUntilSec, state.timeSec + partyDur);
-  if (rng() < Math.min(0.65, TENSION.partyBonusChance + 0.08 * talentCount(state, 'vipFeast'))) {
+  if (rng() < Math.min(0.65, TENSION.partyBonusChance + 0.12 * talentCount(state, 'vipFeast'))) {
     bonus = (['vipCat', 'goldenPaw', 'luckyNap'] as const)[Math.floor(rng() * 3)]!;
     state.eventsSeen += 1;
     if (bonus === 'goldenPaw') {
@@ -1080,7 +1092,7 @@ function fireEvent(state: GameState, rng: () => number, nowEpochMs: number): { e
       let tip = Math.max(BALANCE.vipTipMin, potentialCps(state) * BALANCE.vipTipPotentialCpsSec)
         * baseMultiplier(state)
         * (hasUpgrade(state, 'vipMagnet') ? 2 : 1)
-        * (1 + 1.0 * talentCount(state, 'vipFeast'));
+        * (1 + 1.4 * talentCount(state, 'vipFeast'));
       // VIP Slice specialization: the VIP also buys 380s of that station.
       for (const st of STATIONS) {
         if (hasSpecKind(state, st.id, 'vipLink')) {
@@ -1096,7 +1108,7 @@ function fireEvent(state: GameState, rng: () => number, nowEpochMs: number): { e
   const span = BALANCE.eventIntervalMaxSec - BALANCE.eventIntervalMinSec;
   const interval = Math.max(75, (BALANCE.eventIntervalMinSec + rng() * span)
     * (hasUpgrade(state, 'vipMagnet') ? 0.8 : 1)
-    / (1 + 0.35 * talentCount(state, 'eventMagnet')));
+    / (1 + 0.5 * talentCount(state, 'eventMagnet')));
   state.nextEventAtSec = state.timeSec + interval;
   publishBoard(state, 'party', 0, bonus, coins);
   return { event: 'catParty' as unknown as EventId, coins };
