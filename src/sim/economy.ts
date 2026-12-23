@@ -13,10 +13,12 @@ import type {
   GameState,
   OfflineResult,
   PrestigeResult,
+  SpecializationDef,
   StationDef,
   StationId,
   StationState,
   StoryChapterDef,
+  TalentDef,
   TickResult,
   UpgradeDef,
 } from './types.ts';
@@ -39,7 +41,7 @@ export const BALANCE = {
   prestigeBonusPerStar: 0.1,
   /** UI/bot guidance: prompt prestige at pending >= max(this, 2x current stars);
    *  resetting below that wastes the run (+10%/star). */
-  prestigeRecommendedStars: 15,
+  prestigeRecommendedStars: 20,
   eventIntervalMinSec: 90,
   eventIntervalMaxSec: 150,
   firstEventAtSec: 90,
@@ -55,6 +57,23 @@ export const BALANCE = {
   offlineCapSec: 8 * 3600,
   adDoubleDurationSec: 4 * 3600,
   adInstantSec: 2 * 3600,
+  /** Station specialization unlock: pick 1 of 2 branches at this many units.
+   *  Branch values are tuned so the steady branch (x1.7) and the mechanism
+   *  branch (expected ~x1.7-1.9 under its own playstyle, less otherwise)
+   *  are a real trade-off; route bots verify no route wins by >2x. */
+  specUnlockOwned: 25,
+  specDoubleMultiplier: 1.7,
+  specClickFeedSec: 0.6,
+  specRushSurgeMultiplier: 5,
+  specCritLinkSec: 12,
+  specVipLinkSec: 550,
+  specOfflineOnlineMultiplier: 1.25,
+  specOfflineExtraMultiplier: 4,
+  specPawSurgeMultiplier: 34,
+  specManagerSynergyPerManager: 0.15,
+  specManualMasterMultiplier: 5,
+  specStarResonancePerStar: 0.02,
+  specStarResonanceCap: 1,
 } as const;
 
 export const STATIONS: StationDef[] = [
@@ -110,6 +129,62 @@ export const UPGRADES: UpgradeDef[] = [
 
 export const UPGRADE_BY_ID: Record<string, UpgradeDef> = Object.fromEntries(
   UPGRADES.map((u) => [u.id, u]),
+);
+
+// 16 specializations: one pair per station, picked at 25 units, reset on
+// prestige so every run can branch differently. The steady branch is x1.7;
+// the mechanism branch only pays off if you play its way (tap / crit / event
+// timing / offline / staffing / stars). Terrace and Statue have no steady
+// branch at all — both sides change how the station earns.
+const spec = (stationId: StationId, id: string, kind: SpecializationDef['kind'], name: string): SpecializationDef => ({
+  id, stationId, kind, name,
+  nameKey: `spec.${id}.name`, descKey: `spec.${id}.desc`,
+});
+export const SPECIALIZATIONS: SpecializationDef[] = [
+  spec('milkSaucer', 'milkDoubleCream', 'double', 'Double Cream'),
+  spec('milkSaucer', 'milkWarmRefill', 'clickFeed', 'Warm Refill'),
+  spec('espresso', 'espressoDoubleShot', 'double', 'Double Shot'),
+  spec('espresso', 'espressoRushRoast', 'rushSurge', 'Rush Roast'),
+  spec('croissantOven', 'croissantButterLayers', 'double', 'Butter Layers'),
+  spec('croissantOven', 'croissantGoldenCrust', 'critLink', 'Golden Crust'),
+  spec('cakeStand', 'cakeDisplayDeluxe', 'double', 'Display Deluxe'),
+  spec('cakeStand', 'cakeVipSlice', 'vipLink', 'VIP Slice'),
+  spec('matchaBar', 'matchaDoubleWhisk', 'double', 'Double Whisk'),
+  spec('matchaBar', 'matchaCalmShift', 'offlineCalm', 'Calm Shift'),
+  spec('iceCreamCart', 'iceCreamDoubleScoop', 'double', 'Double Scoop'),
+  spec('iceCreamCart', 'iceCreamPawSundae', 'pawSurge', 'Paw Sundae'),
+  spec('rooftopTerrace', 'terraceSunnyCrew', 'managerSynergy', 'Sunny Crew'),
+  spec('rooftopTerrace', 'terraceHandPoured', 'manualMaster', 'Hand-Poured'),
+  spec('goldenCatStatue', 'statueRushBeacon', 'rushSurge', 'Rush Beacon'),
+  spec('goldenCatStatue', 'statueStarResonance', 'starResonance', 'Star Resonance'),
+];
+export const SPEC_BY_ID: Record<string, SpecializationDef> = Object.fromEntries(
+  SPECIALIZATIONS.map((s) => [s.id, s]),
+);
+export function specsForStation(id: StationId): SpecializationDef[] {
+  return SPECIALIZATIONS.filter((s) => s.stationId === id);
+}
+
+// 9 prestige talents, 3 per build route. Every prestige drafts 3 at random
+// and the player keeps 1 forever; re-picking stacks. Effects are mechanism
+// changes (crits, combos, frenzy charge, self-service, event chaining),
+// sized ~+20-30% route income per stack so routes stay within 2x.
+const talent = (id: string, route: TalentDef['route'], name: string): TalentDef => ({
+  id, route, name, nameKey: `talent.${id}.name`, descKey: `talent.${id}.desc`,
+});
+export const TALENTS: TalentDef[] = [
+  talent('heavyPaws', 'click', 'Heavy Paws'),
+  talent('comboClaws', 'click', 'Combo Claws'),
+  talent('tapFrenzy', 'click', 'Tap Frenzy'),
+  talent('catTraining', 'auto', 'Cat Training'),
+  talent('selfService', 'auto', 'Self-Service Counter'),
+  talent('nightShift', 'auto', 'Night Shift Cats'),
+  talent('eventMagnet', 'event', 'Event Magnet'),
+  talent('longEvents', 'event', 'Longer Parties'),
+  talent('vipFeast', 'event', 'VIP Feast'),
+];
+export const TALENT_BY_ID: Record<string, TalentDef> = Object.fromEntries(
+  TALENTS.map((t) => [t.id, t]),
 );
 
 export const EVENTS: EventDef[] = [
@@ -198,6 +273,11 @@ export function createState(nowEpochMs: number = Date.now()): GameState {
     prestigeCount: 0,
     stations: emptyStations(),
     upgrades: [],
+    specializations: {},
+    talents: {},
+    pendingTalentOffer: [],
+    tapCombo: 0,
+    tapFrenzy: 0,
     achievements: [],
     storyChapter: 0,
     totalClicks: 0,
@@ -230,6 +310,25 @@ export function migrateSave(raw: unknown, nowEpochMs: number = Date.now()): Game
       merged.stations = { ...emptyStations(), ...(data.stations ?? {}) };
       merged.upgrades = Array.isArray(data.upgrades) ? data.upgrades : [];
       merged.achievements = Array.isArray(data.achievements) ? data.achievements : [];
+      // Build-choice fields (added after v1 shipped): old saves get defaults,
+      // unknown ids are dropped so a stale save can never wedge the sim.
+      merged.specializations = {};
+      if (data.specializations && typeof data.specializations === 'object') {
+        for (const s of STATIONS) {
+          const pick = data.specializations[s.id];
+          if (pick && SPEC_BY_ID[pick]?.stationId === s.id) merged.specializations[s.id] = pick;
+        }
+      }
+      merged.talents = {};
+      if (data.talents && typeof data.talents === 'object') {
+        for (const [id, n] of Object.entries(data.talents)) {
+          if (TALENT_BY_ID[id] && typeof n === 'number' && n > 0) merged.talents[id] = Math.floor(n);
+        }
+      }
+      merged.pendingTalentOffer = Array.isArray(data.pendingTalentOffer)
+        ? data.pendingTalentOffer.filter((id) => TALENT_BY_ID[id]) : [];
+      merged.tapCombo = typeof data.tapCombo === 'number' ? data.tapCombo : 0;
+      merged.tapFrenzy = typeof data.tapFrenzy === 'number' ? data.tapFrenzy : 0;
       return merged;
     }
     default:
@@ -263,6 +362,56 @@ export function hasUpgrade(state: GameState, id: string): boolean {
   return state.upgrades.includes(id);
 }
 
+/** Stack count of a permanent prestige talent (0 = not drafted yet). */
+export function talentCount(state: GameState, id: string): number {
+  return state.talents[id] ?? 0;
+}
+
+/** The specialization chosen for a station this run, if any. */
+export function specOf(state: GameState, id: StationId): SpecializationDef | undefined {
+  const pick = state.specializations[id];
+  return pick ? SPEC_BY_ID[pick] : undefined;
+}
+
+export function hasSpecKind(state: GameState, id: StationId, kind: SpecializationDef['kind']): boolean {
+  return specOf(state, id)?.kind === kind;
+}
+
+/** Stations at 25+ units still waiting for their specialization pick. */
+export function pendingSpecializations(state: GameState): StationId[] {
+  return STATIONS
+    .filter((s) => state.stations[s.id].owned >= BALANCE.specUnlockOwned && !state.specializations[s.id])
+    .map((s) => s.id);
+}
+
+/** Pick a station's specialization for this run. One pick per station per
+ *  run; prestige clears picks so the next run can branch the other way. */
+export function chooseSpecialization(state: GameState, stationId: StationId, specId: string): BuyResult {
+  const def = SPEC_BY_ID[specId];
+  if (!def || def.stationId !== stationId) return { ok: false, cost: 0, reason: 'unknown' };
+  if (state.specializations[stationId]) return { ok: false, cost: 0, reason: 'alreadyOwned' };
+  if (state.stations[stationId].owned < BALANCE.specUnlockOwned) return { ok: false, cost: 0, reason: 'locked' };
+  state.specializations[stationId] = specId;
+  return { ok: true, cost: 0 };
+}
+
+/** Keep 1 of the 3 talents drafted by the latest prestige. Stacks forever. */
+export function chooseTalent(state: GameState, talentId: string): BuyResult {
+  if (!TALENT_BY_ID[talentId]) return { ok: false, cost: 0, reason: 'unknown' };
+  if (!state.pendingTalentOffer.includes(talentId)) return { ok: false, cost: 0, reason: 'locked' };
+  state.talents[talentId] = talentCount(state, talentId) + 1;
+  state.pendingTalentOffer = [];
+  return { ok: true, cost: 0 };
+}
+
+/** Tap Frenzy talent: sustained tapping charges up to +30% all income per
+ *  stack; the charge decays when you stop, so idle builds get nothing. */
+export function frenzyMultiplier(state: GameState): number {
+  const stacks = talentCount(state, 'tapFrenzy');
+  if (!stacks) return 1;
+  return 1 + 0.006 * stacks * Math.min(state.tapFrenzy, 60);
+}
+
 export function prestigeMultiplier(state: GameState): number {
   return 1 + BALANCE.prestigeBonusPerStar * state.stars;
 }
@@ -285,12 +434,15 @@ export function rushMultiplier(state: GameState): number {
   return hasUpgrade(state, 'rushHourPlus') ? 4 : BALANCE.rushMultiplier;
 }
 
-/** Prestige x global x ad. Rush is applied separately where it belongs. */
+/** Prestige x global x ad x tap frenzy. Rush is applied separately. */
 export function baseMultiplier(state: GameState): number {
-  return prestigeMultiplier(state) * globalMultiplier(state) * adMultiplier(state);
+  return prestigeMultiplier(state) * globalMultiplier(state) * adMultiplier(state)
+    * frenzyMultiplier(state);
 }
 
-/** Raw coins/sec of one station: units x base x milestones x its upgrades. */
+/** Raw coins/sec of one station: units x base x milestones x its upgrades
+ *  x specialization branch x manager talents. Surge branches read the live
+ *  event clocks, so raw output genuinely spikes during their event. */
 export function stationRawOutput(state: GameState, id: StationId): number {
   const def = STATION_BY_ID[id];
   const st = state.stations[id];
@@ -298,6 +450,30 @@ export function stationRawOutput(state: GameState, id: StationId): number {
   for (const upId of state.upgrades) {
     const up = UPGRADE_BY_ID[upId];
     if (up?.kind === 'station' && up.stationId === id) mult *= up.multiplier;
+  }
+  switch (specOf(state, id)?.kind) {
+    case 'double': mult *= BALANCE.specDoubleMultiplier; break;
+    case 'rushSurge':
+      if (state.timeSec < state.rushUntilSec) mult *= BALANCE.specRushSurgeMultiplier;
+      break;
+    case 'pawSurge':
+      if (state.timeSec < state.goldenPawUntilSec) mult *= BALANCE.specPawSurgeMultiplier;
+      break;
+    case 'offlineCalm': mult *= BALANCE.specOfflineOnlineMultiplier; break;
+    case 'managerSynergy': {
+      const managers = STATIONS.filter((s) => state.stations[s.id].manager).length;
+      mult *= 1 + BALANCE.specManagerSynergyPerManager * managers;
+      break;
+    }
+    case 'starResonance':
+      mult *= 1 + Math.min(BALANCE.specStarResonanceCap,
+        BALANCE.specStarResonancePerStar * state.stars);
+      break;
+    default: break; // clickFeed / critLink / vipLink / manualMaster pay via actions
+  }
+  if (st.manager) {
+    mult *= 1 + 0.2 * talentCount(state, 'catTraining');
+    mult *= 1 + 0.08 * talentCount(state, 'nightShift');
   }
   return st.owned * def.baseOutput * mult;
 }
@@ -307,14 +483,23 @@ export function potentialCps(state: GameState): number {
   return STATIONS.reduce((sum, s) => sum + stationRawOutput(state, s.id), 0);
 }
 
-/** Effective automated coins/sec (managed stations only, excl. Rush Hour). */
+/** Raw automated output: managed stations in full, plus the Self-Service
+ *  talent's fraction of unmanaged stations. `offline` adds Calm Shift. */
+function autoRawOutput(state: GameState, offline = false): number {
+  const selfService = Math.min(0.6, 0.15 * talentCount(state, 'selfService'));
+  return STATIONS.reduce((sum, s) => {
+    const raw = stationRawOutput(state, s.id)
+      * (offline && hasSpecKind(state, s.id, 'offlineCalm')
+        ? BALANCE.specOfflineExtraMultiplier : 1);
+    return sum + raw * (state.stations[s.id].manager ? 1 : selfService);
+  }, 0);
+}
+
+/** Effective automated coins/sec (excl. Rush Hour; incl. Self-Service). */
 export function autoCps(state: GameState, includeAd = true): number {
-  const managed = STATIONS.reduce(
-    (sum, s) => sum + (state.stations[s.id].manager ? stationRawOutput(state, s.id) : 0),
-    0,
-  );
-  const mult = prestigeMultiplier(state) * globalMultiplier(state) * (includeAd ? adMultiplier(state) : 1);
-  return managed * mult;
+  const mult = prestigeMultiplier(state) * globalMultiplier(state)
+    * (includeAd ? adMultiplier(state) : 1) * frenzyMultiplier(state);
+  return autoRawOutput(state) * mult;
 }
 
 /** Effective value of one main "serve guest" click right now. */
@@ -335,9 +520,12 @@ export function clickValue(state: GameState): number {
   return raw * baseMultiplier(state) * paw * rushMultiplier(state);
 }
 
-/** Effective payout for manually serving one station right now. */
+/** Effective payout for manually serving one station right now.
+ *  Hand-Poured specialization pays x5 and works even with a manager. */
 export function manualPayout(state: GameState, id: StationId): number {
-  return stationRawOutput(state, id) * BALANCE.manualPayoutSec
+  const specMult = hasSpecKind(state, id, 'manualMaster')
+    ? BALANCE.specManualMasterMultiplier : 1;
+  return stationRawOutput(state, id) * BALANCE.manualPayoutSec * specMult
     * baseMultiplier(state) * rushMultiplier(state);
 }
 
@@ -412,13 +600,43 @@ export function cheapestNextPurchase(state: GameState): number {
  */
 export function click(state: GameState, stationId?: StationId, rng: () => number = Math.random): ClickResult {
   if (stationId === undefined) {
-    const crit = rng() < BALANCE.clickCritChance;
-    const gained = earn(state, clickValue(state) * (crit ? BALANCE.clickCritMultiplier : 1));
+    state.tapFrenzy = Math.min(60, state.tapFrenzy + 1);
+    const critChance = Math.min(0.5,
+      BALANCE.clickCritChance + 0.04 * talentCount(state, 'heavyPaws'));
+    const crit = rng() < critChance;
+    const value = clickValue(state);
+    let amount = value * (crit ? BALANCE.clickCritMultiplier : 1);
+    // Combo Claws: every 25th tap pays a bonus burst of tap value.
+    let combo = false;
+    const comboStacks = talentCount(state, 'comboClaws');
+    if (comboStacks > 0) {
+      state.tapCombo += 1;
+      if (state.tapCombo >= 25) {
+        state.tapCombo = 0;
+        combo = true;
+        amount += value * 6 * comboStacks
+          + potentialCps(state) * 0.8 * comboStacks
+            * baseMultiplier(state) * rushMultiplier(state);
+      }
+    }
+    // Specialization links: Warm Refill pays per tap, Golden Crust per crit.
+    for (const s of STATIONS) {
+      const kind = specOf(state, s.id)?.kind;
+      if (kind === 'clickFeed') {
+        amount += stationRawOutput(state, s.id) * BALANCE.specClickFeedSec
+          * baseMultiplier(state) * rushMultiplier(state);
+      } else if (kind === 'critLink' && crit) {
+        amount += stationRawOutput(state, s.id) * BALANCE.specCritLinkSec
+          * baseMultiplier(state) * rushMultiplier(state);
+      }
+    }
+    const gained = earn(state, amount);
     state.totalClicks += 1;
-    return { gained, kind: 'serve', blocked: false, crit };
+    return { gained, kind: 'serve', blocked: false, crit, combo };
   }
   const st = state.stations[stationId];
-  if (st.owned === 0 || st.manager || st.manualCooldownSec > 0) {
+  const handPoured = hasSpecKind(state, stationId, 'manualMaster');
+  if (st.owned === 0 || (st.manager && !handPoured) || st.manualCooldownSec > 0) {
     return { gained: 0, kind: 'station', stationId, blocked: true };
   }
   const gained = earn(state, manualPayout(state, stationId));
@@ -433,20 +651,32 @@ function fireEvent(state: GameState, rng: () => number, nowEpochMs: number): { e
   const event = EVENTS[Math.floor(rng() * EVENTS.length)]!.id;
   state.eventsSeen += 1;
   let coins = 0;
+  const longEvents = 1 + 0.6 * talentCount(state, 'longEvents');
   switch (event) {
     case 'rushHour':
       state.rushUntilSec = state.timeSec
-        + (hasUpgrade(state, 'rushHourPlus') ? 45 : BALANCE.rushDurationSec);
+        + (hasUpgrade(state, 'rushHourPlus') ? 45 : BALANCE.rushDurationSec) * longEvents;
       break;
     case 'goldenPaw':
       state.goldenPawUntilSec = state.timeSec
-        + (hasUpgrade(state, 'goldenPawPlus') ? 25 : BALANCE.goldenPawDurationSec);
+        + (hasUpgrade(state, 'goldenPawPlus') ? 25 : BALANCE.goldenPawDurationSec) * longEvents;
       break;
     case 'vipCat': {
-      const tip = Math.max(BALANCE.vipTipMin, potentialCps(state) * BALANCE.vipTipPotentialCpsSec)
-        * prestigeMultiplier(state) * globalMultiplier(state) * adMultiplier(state)
-        * (hasUpgrade(state, 'vipMagnet') ? 2 : 1);
+      let tip = Math.max(BALANCE.vipTipMin, potentialCps(state) * BALANCE.vipTipPotentialCpsSec)
+        * baseMultiplier(state)
+        * (hasUpgrade(state, 'vipMagnet') ? 2 : 1)
+        * (1 + 1.0 * talentCount(state, 'vipFeast'));
+      // VIP Slice specialization: the VIP also buys 450s of that station.
+      for (const s of STATIONS) {
+        if (hasSpecKind(state, s.id, 'vipLink')) {
+          tip += stationRawOutput(state, s.id) * BALANCE.specVipLinkSec * baseMultiplier(state);
+        }
+      }
       coins = earn(state, tip);
+      // VIP Feast chains the visit into a mini Rush Hour.
+      if (talentCount(state, 'vipFeast') > 0) {
+        state.rushUntilSec = Math.max(state.rushUntilSec, state.timeSec + 8);
+      }
       break;
     }
     case 'luckyNap':
@@ -456,7 +686,8 @@ function fireEvent(state: GameState, rng: () => number, nowEpochMs: number): { e
   }
   const span = BALANCE.eventIntervalMaxSec - BALANCE.eventIntervalMinSec;
   const interval = (BALANCE.eventIntervalMinSec + rng() * span)
-    * (hasUpgrade(state, 'vipMagnet') ? 0.8 : 1);
+    * (hasUpgrade(state, 'vipMagnet') ? 0.8 : 1)
+    / (1 + 0.35 * talentCount(state, 'eventMagnet'));
   state.nextEventAtSec = state.timeSec + interval;
   return { event, coins };
 }
@@ -514,6 +745,7 @@ export function tick(
 ): TickResult {
   state.timeSec += dtSec;
   state.lastSeenEpochMs = nowEpochMs;
+  if (state.tapFrenzy > 0) state.tapFrenzy = Math.max(0, state.tapFrenzy - 0.5 * dtSec);
   for (const s of STATIONS) {
     const st = state.stations[s.id];
     if (st.manualCooldownSec > 0) st.manualCooldownSec = Math.max(0, st.manualCooldownSec - dtSec);
@@ -541,24 +773,42 @@ export function pendingStars(state: GameState): number {
   return Math.floor(Math.sqrt(state.runLifetime / BALANCE.prestigeDivisor));
 }
 
-/** Reset the run for pending stars. Keeps stars, achievements, story,
- *  all-time lifetime and lifetime counters. Requires >= 1 pending star. */
+/** Reset the run for pending stars and draft a talent. Keeps stars,
+ *  achievements, story, all-time lifetime, lifetime counters and drafted
+ *  talents (permanent, stacking). Clears stations, managers, upgrades and
+ *  specialization picks — re-picking branches each run is the point.
+ *  The draft offers 3 talents, one per build route; chooseTalent keeps 1. Prestiging
+ *  again before choosing discards the unpicked offer. Requires >= 1 star. */
 export function prestige(state: GameState, rng: () => number = Math.random): PrestigeResult {
   const gained = pendingStars(state);
-  if (gained < 1) return { ok: false, starsGained: 0 };
+  if (gained < 1) return { ok: false, starsGained: 0, talentOffer: [] };
   state.stars += gained;
   state.prestigeCount += 1;
   state.coins = 0;
   state.runLifetime = 0;
   state.stations = emptyStations();
   state.upgrades = [];
+  state.specializations = {};
+  state.tapCombo = 0;
+  state.tapFrenzy = 0;
   state.rushUntilSec = 0;
   state.goldenPawUntilSec = 0;
   state.adBoostUntilSec = 0;
+  // Stratified draft: one talent per build route, so every prestige is a
+  // real route decision and draft luck cannot decide the run.
+  const offer = (['click', 'auto', 'event'] as const).map((route) => {
+    const pool = TALENTS.filter((t) => t.route === route);
+    return pool[Math.floor(rng() * pool.length)]!.id;
+  });
+  for (let i = offer.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [offer[i], offer[j]] = [offer[j]!, offer[i]!];
+  }
+  state.pendingTalentOffer = offer;
   const span = BALANCE.eventIntervalMaxSec - BALANCE.eventIntervalMinSec;
   state.nextEventAtSec = state.timeSec + BALANCE.eventIntervalMinSec + rng() * span;
   checkAchievements(state);
-  return { ok: true, starsGained: gained };
+  return { ok: true, starsGained: gained, talentOffer: offer };
 }
 
 // ------------------------------------------------------- offline & ads ---
@@ -573,11 +823,17 @@ export function offlineEarnings(
   elapsedSec: number,
   nowEpochMs: number = Date.now(),
 ): OfflineResult {
-  const creditedSec = Math.min(Math.max(elapsedSec, 0), BALANCE.offlineCapSec);
-  const rate = nowEpochMs < state.luckyNapUntilEpochMs
+  const nightShift = talentCount(state, 'nightShift');
+  const creditedSec = Math.min(Math.max(elapsedSec, 0),
+    BALANCE.offlineCapSec + nightShift * 4 * 3600);
+  const baseRate = nowEpochMs < state.luckyNapUntilEpochMs
     ? BALANCE.luckyNapOfflineRate
     : BALANCE.offlineRate;
-  const coins = earn(state, autoCps(state, false) * rate * creditedSec);
+  const rate = Math.min(1.5, baseRate + 0.25 * nightShift);
+  // Offline raw includes Calm Shift x4 and Self-Service, excludes ad/frenzy/rush.
+  const coins = earn(state,
+    autoRawOutput(state, true) * prestigeMultiplier(state) * globalMultiplier(state)
+    * rate * creditedSec);
   state.lastSeenEpochMs = nowEpochMs;
   checkAchievements(state);
   checkStory(state);

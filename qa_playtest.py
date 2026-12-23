@@ -107,6 +107,51 @@ try:
         page.screenshot(path=f'{ROOT}/shots/qa-desktop-offline.png')
         page.click('#modal-primary'); page.wait_for_timeout(500)
         check('离线领取后关闭', not page.locator('#modal-overlay.on').count(), f'coins={coins(page)}')
+
+        # ---------- 专精二选一 + 声望天赋三选一 ----------
+        page.add_init_script("""try { const k='cozy-cat-cafe-save-v1'; const raw=localStorage.getItem(k);
+            if (raw && !sessionStorage.getItem('qa-build')) { sessionStorage.setItem('qa-build','1');
+            const s=JSON.parse(raw); const st=JSON.parse(s.state);
+            st.coins += 200000; st.runLifetime = 400000000;
+            st.stations.milkSaucer.owned = 24; st.stations.milkSaucer.manager = true;
+            s.meta.storyShown = 5; s.meta.lang = 'en';
+            s.state=JSON.stringify(st); s.savedAt=Date.now(); localStorage.setItem(k, JSON.stringify(s)); } } catch(e) {}""")
+        page.reload()
+        page.wait_for_selector('#game canvas'); page.wait_for_timeout(1500)
+        page.click('.tab[data-tab="shop"]'); page.wait_for_timeout(300)
+        page.click('.station >> nth=0 >> .buy-btn')  # 第 25 级触发专精
+        page.wait_for_selector('#choice-overlay.on', timeout=10000)
+        spec_txt = page.inner_text('#choice-overlay')
+        check('专精二选一弹窗', 'Double Cream' in spec_txt and 'Warm Refill' in spec_txt and '{' not in spec_txt,
+              spec_txt[:80].replace('\n', ' '))
+        page.screenshot(path=f'{ROOT}/shots/qa-desktop-spec.png')
+        page.click('.choice-card[data-choice-id="milkWarmRefill"]')
+        page.wait_for_timeout(600)
+        meta3 = page.inner_text('.station >> nth=0 >> .s-meta')
+        check('专精生效显示', 'Warm Refill' in meta3, meta3)
+        # 切中文后声望抽天赋
+        page.click('.tab[data-tab="settings"]'); page.wait_for_timeout(300)
+        page.select_option('#set-lang', 'zh'); page.wait_for_timeout(600)
+        page.click('.tab[data-tab="prestige"]'); page.wait_for_timeout(400)
+        page.click('#page-prestige .big-btn')
+        page.wait_for_selector('#modal-overlay.on', timeout=10000)
+        page.click('#modal-primary')
+        page.wait_for_selector('#choice-overlay.on', timeout=10000)
+        talent_txt = page.inner_text('#choice-overlay')
+        check('声望天赋三选一(中文)', '选择天赋' in talent_txt and '流' in talent_txt and '{' not in talent_txt
+              and page.locator('.choice-card').count() == 3, talent_txt[:80].replace('\n', ' '))
+        page.screenshot(path=f'{ROOT}/shots/qa-desktop-talent-zh.png')
+        page.click('.choice-card >> nth=0')
+        page.wait_for_timeout(800)
+        prestige_txt = page.inner_text('#page-prestige')
+        check('天赋入账声望页', '你的天赋' in prestige_txt, prestige_txt[:80].replace('\n', ' '))
+        page.wait_for_timeout(5500)  # 等 persist
+        page.reload(); page.wait_for_selector('#game canvas'); page.wait_for_timeout(1500)
+        page.click('.tab[data-tab="prestige"]'); page.wait_for_timeout(400)
+        check('刷新天赋保留', '你的天赋' in page.inner_text('#page-prestige'), '')
+        page.click('.tab[data-tab="shop"]'); page.wait_for_timeout(300)
+        meta4 = page.inner_text('.station >> nth=0 >> .s-meta')
+        check('声望后专精重置可重选', 'Warm Refill' not in meta4 and '暖心续杯' not in meta4, meta4)
         ctx.close()
 
         # ---------- 手机 390x844 ----------

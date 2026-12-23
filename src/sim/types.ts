@@ -99,6 +99,48 @@ export interface StoryChapterDef {
 /** Rewarded-ad boosts. The ad adapter lives elsewhere; sim only grants. */
 export type BoostKind = 'adDouble4h' | 'adInstant2h';
 
+/**
+ * Station specialization: at 25 units owned the player picks ONE of two
+ * branches for that station. The pick lasts the run; prestige clears it so
+ * the next run can build differently. Most branches are mechanism effects
+ * (tap / crit / event / offline / manager links), not flat percentages.
+ */
+export type SpecKind =
+  | 'double'        // steady x1.7 station output
+  | 'clickFeed'     // every main tap also pays 0.6s of this station
+  | 'rushSurge'     // x5 station output during Rush Hour (stacks with Rush)
+  | 'critLink'      // tap crits also pay 12s of this station
+  | 'vipLink'       // VIP Cat tip also pays 550s of this station
+  | 'offlineCalm'   // x1.25 online, counts x4 extra while offline
+  | 'pawSurge'      // x34 station output during Golden Paw
+  | 'managerSynergy'// +15% per cat manager on staff
+  | 'manualMaster'  // hand-serve pays x5, even with a manager on duty
+  | 'starResonance';// +2% per banked star, capped at +100%
+
+export interface SpecializationDef {
+  id: string;
+  stationId: StationId;
+  kind: SpecKind;
+  name: string;
+  nameKey: I18nKey;
+  descKey: I18nKey;
+}
+
+/** Prestige talent routes: the three build directions a draft can feed. */
+export type TalentRoute = 'click' | 'auto' | 'event';
+
+/**
+ * Permanent talent drafted 1-of-3 on every prestige. Talents stack: picking
+ * the same talent on a later prestige raises its stack count.
+ */
+export interface TalentDef {
+  id: string;
+  route: TalentRoute;
+  name: string;
+  nameKey: I18nKey;
+  descKey: I18nKey;
+}
+
 export interface StationState {
   owned: number;
   manager: boolean;
@@ -120,6 +162,16 @@ export interface GameState {
   stations: Record<StationId, StationState>;
   /** Owned upgrade ids (reset on prestige). */
   upgrades: string[];
+  /** Chosen specialization id per station (reset on prestige: re-pick each run). */
+  specializations: Partial<Record<StationId, string>>;
+  /** Permanent prestige talents: talent id -> stack count (kept forever). */
+  talents: Record<string, number>;
+  /** Talent ids offered by the latest prestige, awaiting a 1-of-3 pick. */
+  pendingTalentOffer: string[];
+  /** Main taps since the last Combo Claws bonus. */
+  tapCombo: number;
+  /** Tap Frenzy charge 0..60, decays while not tapping. */
+  tapFrenzy: number;
   /** Unlocked achievement ids (kept across prestige). */
   achievements: string[];
   /** Highest story chapter index unlocked, -1 = none (kept across prestige). */
@@ -149,6 +201,8 @@ export interface ClickResult {
   /** True when the station was on cooldown / already automated: gained 0. */
   blocked: boolean;
   crit?: boolean;
+  /** True when this tap triggered the Combo Claws bonus payout. */
+  combo?: boolean;
 }
 
 export interface BuyResult {
@@ -173,6 +227,8 @@ export interface TickResult {
 export interface PrestigeResult {
   ok: boolean;
   starsGained: number;
+  /** The 3 talent ids drafted for this prestige (pick 1 via chooseTalent). */
+  talentOffer: string[];
 }
 
 export interface OfflineResult {

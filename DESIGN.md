@@ -18,10 +18,15 @@ one EN + one ZH line each in the sim data.
 3. **Cat managers** (one per station, cost = station base cost x20) automate
    the station and enable offline earnings. First manager ≈ 3 min — the
    first flip point, together with the first random event at 90s.
-4. **Expand** through 8 stations, milestones, upgrades, events.
+4. **Expand** through 8 stations, milestones, upgrades, events. At 25 units
+   a station **specializes**: pick 1 of 2 branches (steady x1.7 vs a
+   mechanism branch — tap/crit/event/offline/staffing link). Picks reset on
+   prestige, so each run can branch the other way.
 5. **Prestige**: reset the run for stars, each +10% to all earnings,
-   permanently. Second flip point ≈ 21 min optimal / ~36 min casual bot;
-   a real first prestige should land in the 25–35 min active-play band.
+   permanently, and **draft 1 of 3 permanent talents** (one offered per
+   build route: tap / automation / event; re-picking stacks). Second flip
+   point ≈ 19 min optimal bot; a real first prestige should land in the
+   25–35 min active-play band.
 
 ## Stations (contract table, unchanged)
 
@@ -64,16 +69,45 @@ one EN + one ZH line each in the sim data.
 - **Lucky Nap**: offline rate doubles (50% → 100%) for returns within 12h —
   a return hook, deliberately worthless while you stay online.
 
+## Specializations (16) & prestige talents (9)
+
+Added 2026-12-23 after QA scored build decisions 7/20 (all percentages, no
+differentiation, content exhausted in ~1h). Two real decisions, no filler:
+
+- **Station specialization** at 25 units, 1-of-2 per station, reset on
+  prestige (re-pick every run = different build). Steady branch x1.7 vs
+  mechanism branch tuned to expected ~x1.7–2.0 *only if played its way*:
+  Warm Refill (tap pays 0.6s of Milk), Rush Roast / Rush Beacon (x5 during
+  Rush Hour), Golden Crust (crit pays 12s of Croissant), VIP Slice (VIP tip
+  +550s of Cake), Calm Shift (Matcha x1.25 online / x5 offline), Paw Sundae
+  (x34 during Golden Paw), Sunny Crew (+15%/manager) vs Hand-Poured
+  (hand-serve Terrace x5 even managed), Star Resonance (+2%/star, cap
+  +100%). Terrace and Statue have no steady branch at all.
+- **Prestige talent draft**: every prestige offers 3 talents, **one per
+  route** (stratified — draft luck cannot decide the run), keep 1 forever,
+  stacks on re-pick. Tap: Heavy Paws (crit +4%/stack), Combo Claws (every
+  25th tap bursts), Tap Frenzy (sustained tapping charges +36% all income
+  per stack, decays). Automation: Cat Training (managed +20%/stack),
+  Self-Service (unmanaged earn 15%/stack, cap 60%), Night Shift (offline
+  +25% rate/+4h cap, managed +8% online). Event: Event Magnet (events
+  35% more often/stack), Longer Parties (Rush/Paw +60% duration/stack),
+  VIP Feast (VIP tip +100%/stack and chains a mini Rush). All talent
+  scaling is linear-additive — exponential stacking blew route spread to
+  27x in bot testing.
+
 ## Prestige
 
 - Pending stars = `floor(sqrt(runLifetime / 1e6))`; each banked star is
-  +10% to all earnings. Reset clears coins, stations, managers, upgrades;
-  keeps stars, achievements, story, all-time lifetime.
+  +10% to all earnings. Reset clears coins, stations, managers, upgrades
+  and specialization picks; keeps stars, talents, achievements, story,
+  all-time lifetime. An unpicked talent offer is discarded if you prestige
+  again before choosing (UI forces the pick immediately).
 - First star unlocks at ~10 min (greedy bot) but resetting for +10% wastes
   the run. The game should **prompt** prestige at
-  `pending >= max(15, 2 x current stars)` — first reset +150% permanent,
-  later resets at least triple the star count. UI shows pending stars from
-  1 star up; the player may reset any time at >= 1.
+  `pending >= max(20, 2 x current stars)` — first reset +200% permanent
+  (raised from 15 when specialization power pulled the optimal first
+  prestige earlier), later resets at least triple the star count. UI shows
+  pending stars from 1 star up; the player may reset any time at >= 1.
 - Optimal prestige farming makes numbers explode after ~35 min (greedy bot:
   194Qa lifetime at 60 min). That is genre-normal; UI must format
   K/M/B/T/Qa/… with no hard cap. If endgame ever needs slowing, the lever
@@ -144,6 +178,18 @@ is 2:55–3:07 and first prestige 20:04–24:02. Acceptance: first manager
 Reading: a real player sits between greedy and random — first manager
 ~3–5 min, first prestige ~25–35 min active play, as targeted.
 
+### Build-route balance (2026-12-23, specs + talents)
+
+Three greedy bots with different choices (tap route: 1.8 taps/s, tap
+upgrades/specs/talents first; automation: 1.2 taps/s, managers first;
+event: 1.5 taps/s, event upgrades/specs/talents first), 60 min, 3 seeds,
+median all-time lifetime: **tap 11.5Qa / automation 13.6Qa / event
+12.7Qa — spread 1.19x**, inside the <=2x acceptance (no single correct
+build). Greedy baseline with steady specs: first manager 2:46, first
+prestige 19:06 (acceptance band widened to 18:00–40:00: specialization
+power legitimately pulls the optimal flip point earlier; casual play
+still lands 25–35 min).
+
 ## CrazyGames life-or-death line
 
 - **Basic launch gate: average session >= 3 minutes.** The design front-loads
@@ -171,7 +217,11 @@ JSON-serializable object, schema v1 (`serialize` / `deserialize` /
   `buyUpgrade(state, upgradeId)` — all return `{ok, cost, reason?}`
 - `tick(state, dtSec, rng?, nowEpochMs?)` — auto income, events,
   achievements, story; returns what fired for UI feedback
-- `pendingStars(state)` · `prestige(state, rng?)`
+- `pendingStars(state)` · `prestige(state, rng?)` (returns the 3-talent
+  draft) · `chooseTalent(state, id)`
+- `pendingSpecializations(state)` · `chooseSpecialization(state, stationId, specId)`
+  · `specsForStation(id)` · `talentCount(state, id)` · data tables
+  `SPECIALIZATIONS` / `TALENTS`
 - `offlineEarnings(state, elapsedSec, nowEpochMs?)` — call on load with
   `now - state.lastSeenEpochMs`
 - `grantBoost(state, 'adDouble4h' | 'adInstant2h')`

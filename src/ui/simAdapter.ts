@@ -17,7 +17,11 @@ interface SimApi { [k: string]: any } // eslint-disable-line @typescript-eslint/
 export interface StationView {
   id: StationId; level: number; manager: boolean;
   cost: number; managerCost: number; output: number; unlocked: boolean; cooldown: number;
+  specNameKey?: string; specPending: boolean;
 }
+export interface ChoiceView { id: string; nameKey: string; descKey: string; fallbackName: string }
+export interface SpecChoiceView { stationId: StationId; options: ChoiceView[] }
+export interface TalentView extends ChoiceView { route: string; count: number }
 export interface UpgradeView { id: string; cost: number; owned: boolean; nameKey: string; descKey: string; fallbackName: string }
 export interface AchDefView { id: string; nameKey: string; descKey: string; fallbackName: string; progress: number; done: boolean }
 export interface StoryView { index: number; titleKey: string; text: Record<string, string> }
@@ -25,6 +29,7 @@ export interface GameView {
   coins: number; stars: number; perSecond: number; totalEarned: number; clicks: number;
   boostLeftSec: number; rushLeftSec: number; pawLeftSec: number; nextEventInSec: number;
   prestigeGain: number; stations: StationView[]; upgrades: UpgradeView[]; achievements: AchDefView[];
+  pendingSpecs: SpecChoiceView[]; talentOffer: TalentView[]; talents: TalentView[];
 }
 export interface TickOut {
   event?: string; eventCoins: number; newAchievements: string[]; newStoryChapter: number;
@@ -44,6 +49,12 @@ export async function initSim(): Promise<boolean> {
 }
 
 const num = (v: unknown, d = 0): number => (typeof v === 'number' && Number.isFinite(v) ? v : d);
+
+function talentView(id: string, count: number): TalentView | null {
+  const def = api?.TALENT_BY_ID?.[id];
+  if (!def) return null;
+  return { id, route: def.route, nameKey: def.nameKey, descKey: def.descKey, fallbackName: def.name, count };
+}
 
 export class Game {
   state: AnyState;
@@ -69,7 +80,7 @@ export class Game {
         cost: stub.stationCost(st, id), managerCost: stub.managerCost(id),
         output: stub.stationOutput(st, id),
         unlocked: i === 0 || st.stations[id].level > 0 || st.stations[STATION_IDS[i - 1]].level > 0,
-        cooldown: 0,
+        cooldown: 0, specPending: false,
       }));
       return {
         coins: st.coins, stars: st.stars, perSecond: stub.perSecond(st),
@@ -82,7 +93,7 @@ export class Game {
           id: u.id, cost: u.cost, owned: Boolean(st.upgrades[u.id]),
           nameKey: `upgrade.${u.id}.name`, descKey: `upgrade.${u.id}.desc`, fallbackName: u.id,
         })),
-        achievements: [],
+        achievements: [], pendingSpecs: [], talentOffer: [], talents: [],
       };
     }
     const stations: StationView[] = STATION_IDS.map((id, i) => {
@@ -97,6 +108,8 @@ export class Game {
         output: num(api!.stationRawOutput?.(s, simId)),
         unlocked: i === 0 || num(raw.owned) > 0 || prev > 0,
         cooldown: num(raw.manualCooldownSec),
+        specNameKey: api!.specOf?.(s, simId)?.nameKey,
+        specPending: num(raw.owned) >= 25 && !s.specializations?.[simId],
       };
     });
     const ownedUp: string[] = Array.isArray(s.upgrades) ? s.upgrades : [];
@@ -128,6 +141,16 @@ export class Game {
       nextEventInSec: Math.max(0, num(s.nextEventAtSec) - num(s.timeSec)),
       prestigeGain: num(api.pendingStars?.(s)),
       stations, upgrades, achievements,
+      pendingSpecs: (api.pendingSpecializations?.(s) ?? []).map((simId: string) => ({
+        stationId: STATION_IDS.find((id) => SIM_ID[id] === simId) ?? 'milk',
+        options: (api!.specsForStation?.(simId) ?? []).map((o: AnyState) => ({
+          id: o.id, nameKey: o.nameKey, descKey: o.descKey, fallbackName: o.name,
+        })),
+      })),
+      talentOffer: (Array.isArray(s.pendingTalentOffer) ? s.pendingTalentOffer : [])
+        .map((id: string) => talentView(id, 0)).filter(Boolean) as TalentView[],
+      talents: Object.entries(s.talents ?? {})
+        .map(([id, n]) => talentView(id, num(n))).filter(Boolean) as TalentView[],
     };
   }
 
@@ -140,10 +163,25 @@ export class Game {
   storyUnlockedIndex(): number { return api ? num(this.state.storyChapter, -1) : -1; }
 
   lastClickCrit = false;
+  lastClickCombo = false;
   click(): number {
     if (!api) { this.lastClickCrit = false; return stub.click(this.state as unknown as stub.StubState); }
-    try { const r = api.click(this.state); this.lastClickCrit = Boolean(r?.crit); return num(r?.gained); }
-    catch { this.lastClickCrit = false; return 0; }
+    try {
+      const r = api.click(this.state);
+      this.lastClickCrit = Boolean(r?.crit);
+      this.lastClickCombo = Boolean(r?.combo);
+      return num(r?.gained);
+    } catch { this.lastClickCrit = false; this.lastClickCombo = false; return 0; }
+  }
+  chooseSpec(id: StationId, specId: string): boolean {
+    if (!api) return false;
+    try { return Boolean(api.chooseSpecialization(this.state, SIM_ID[id], specId)?.ok); }
+    catch { return false; }
+  }
+  chooseTalent(talentId: string): boolean {
+    if (!api) return false;
+    try { return Boolean(api.chooseTalent(this.state, talentId)?.ok); }
+    catch { return false; }
   }
   /** 手动服务某站点（未雇店员时点图标），返回收益，冷却中为 0。 */
   serve(id: StationId): number {

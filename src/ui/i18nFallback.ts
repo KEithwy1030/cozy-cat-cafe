@@ -62,6 +62,13 @@ const EN: Record<string, string> = {
   'ach.rich2.name': 'Café Tycoon', 'ach.rich2.desc': 'Earn 1M coins total',
   'ach.fullHouse.name': 'Full House', 'ach.fullHouse.desc': 'Own every station',
   'ach.prestige1.name': 'Shiny Reopening', 'ach.prestige1.desc': 'Prestige once',
+  'spec.title': 'Station Specialization!', 'spec.ready': 'Specialize!',
+  'spec.body': '{station} reached Lv.25. Pick its specialty for this run.',
+  'spec.chosen': '⭐ {name} specialized!',
+  'talent.title': 'Choose a Talent!', 'talent.chosen': '🌟 Talent learned: {name}!',
+  'talent.body': 'Pick one permanent talent. Talents stack every prestige.',
+  'talent.route.click': '👆 Tap build', 'talent.route.auto': '🐾 Automation build',
+  'talent.route.event': '✨ Event build', 'prestige.talents': 'Your Talents',
   'share.text': 'I run a cozy cat café and my cats earn {n} coins/sec! Come play Cozy Cat Café 🐱☕',
 };
 let lang = 'en';

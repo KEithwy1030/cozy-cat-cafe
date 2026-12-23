@@ -138,6 +138,67 @@ async function boot(): Promise<void> {
     persist();
   };
 
+  // ---------- 专精二选一 / 天赋三选一（排队弹窗，不与故事/离线弹窗叠） ----------
+  let choosing = false;
+  const SPEC_ICONS: Record<string, string> = {
+    milkWarmRefill: '👆', espressoRushRoast: '☀️', croissantGoldenCrust: '💥',
+    cakeVipSlice: '🐱', matchaCalmShift: '😴', iceCreamPawSundae: '🐾',
+    terraceSunnyCrew: '🐾', terraceHandPoured: '👆', statueRushBeacon: '☀️',
+    statueStarResonance: '⭐',
+  };
+  async function processChoices(): Promise<void> {
+    if (choosing) return;
+    choosing = true;
+    try {
+      for (;;) {
+        if (document.getElementById('modal-overlay')?.classList.contains('on')) {
+          await new Promise((r) => setTimeout(r, 800));
+          continue;
+        }
+        const v = game.view();
+        if (v.talentOffer.length) {
+          const pick = await hud.showChoices({
+            icon: '🌟', title: t('talent.title'), body: t('talent.body'),
+            options: v.talentOffer.map((o) => ({
+              id: o.id,
+              icon: o.route === 'click' ? '👆' : o.route === 'auto' ? '🐾' : '✨',
+              tag: t(`talent.route.${o.route}`),
+              name: t(o.nameKey) === o.nameKey ? o.fallbackName : t(o.nameKey),
+              desc: t(o.descKey) === o.descKey ? '' : t(o.descKey),
+            })),
+          });
+          if (game.chooseTalent(pick)) {
+            const o = v.talentOffer.find((x) => x.id === pick);
+            sfx('prestige'); track('talent_pick', { id: pick });
+            hud.toast(t('talent.chosen', { name: o ? (t(o.nameKey) === o.nameKey ? o.fallbackName : t(o.nameKey)) : pick }));
+            renderPages(); persist();
+          }
+          continue;
+        }
+        const pending = v.pendingSpecs[0];
+        if (pending) {
+          const pick = await hud.showChoices({
+            icon: '✨', title: t('spec.title'),
+            body: t('spec.body', { station: t(`station.${pending.stationId}.name`) }),
+            options: pending.options.map((o) => ({
+              id: o.id, icon: SPEC_ICONS[o.id] ?? '⭐',
+              name: t(o.nameKey) === o.nameKey ? o.fallbackName : t(o.nameKey),
+              desc: t(o.descKey) === o.descKey ? '' : t(o.descKey),
+            })),
+          });
+          if (game.chooseSpec(pending.stationId, pick)) {
+            const o = pending.options.find((x) => x.id === pick);
+            sfx('upgrade'); track('spec_pick', { station: pending.stationId, id: pick });
+            hud.toast(t('spec.chosen', { name: o ? (t(o.nameKey) === o.nameKey ? o.fallbackName : t(o.nameKey)) : pick }));
+            hud.render(game.view()); renderPages(); persist();
+          }
+          continue;
+        }
+        break;
+      }
+    } finally { choosing = false; }
+  }
+
   hud = new Hud(t, {
     onBuy: (id) => {
       if (game.buyStation(id as StationId)) {
@@ -146,6 +207,7 @@ async function boot(): Promise<void> {
         fx.emit({ type: 'buy', stationId: id });
         if (meta.storyShown < 0) showStory(0); // 首局先让玩家点按赚钱，买下第一站再讲故事
         syncScene(); renderPages();
+        void processChoices();
       } else { sfx('error'); hud.toast(t('toast.cantAfford')); }
     },
     onHire: (id) => {
@@ -177,6 +239,7 @@ async function boot(): Promise<void> {
         fx.emit({ type: 'prestige' });
         hud.toast(t('prestige.done'));
         syncScene(); renderPages(); persist();
+        void processChoices(); // 声望天赋三选一
       }
     },
     onBoost: async (kind) => {
@@ -252,7 +315,8 @@ async function boot(): Promise<void> {
     const gain = game.click();
     sfx('tap');
     if (!meta.firstTap) { meta.firstTap = true; track('first_tap'); }
-    if (game.lastClickCrit) { sfx('milestone'); hud.floater(x, y, `💥 +${fmt(gain)}`, true); }
+    if (game.lastClickCombo) { sfx('milestone'); hud.floater(x, y, `🔥 +${fmt(gain)}`, true); }
+    else if (game.lastClickCrit) { sfx('milestone'); hud.floater(x, y, `💥 +${fmt(gain)}`, true); }
     else hud.floater(x, y, `+${fmt(gain)}`, gain >= 100);
     hud.flyCoin(e.clientX, e.clientY);
     fx.emit({ type: 'tap', x: x / rect.width, y: y / rect.height });
@@ -333,6 +397,7 @@ async function boot(): Promise<void> {
     }
   }
   persist();
+  setTimeout(() => void processChoices(), 1200);
 }
 
 void boot();

@@ -35,6 +35,7 @@ const $ = (id: string) => document.getElementById(id)!;
 const TABS = ['shop', 'upgrades', 'achievements', 'prestige', 'settings'] as const;
 
 export interface AchView { id: string; icon: string; name: string; desc: string; progress: number; done: boolean }
+export interface ChoiceOption { id: string; icon: string; tag?: string; name: string; desc: string }
 export interface SettingsView { lang: string; sound: boolean; music: boolean }
 
 export class Hud {
@@ -129,6 +130,7 @@ export class Hud {
       els.root.classList.toggle('locked', !s.unlocked);
       els.meta.textContent = s.level > 0
         ? `${t('shop.level', { n: s.level })} · ${t('shop.output', { n: fmt(s.output) })}`
+          + (s.specNameKey ? ` · ⭐ ${t(s.specNameKey)}` : s.specPending ? ` · ✨ ${t('spec.ready')}` : '')
         : t('shop.locked');
       els.buy.textContent = `🪙 ${fmt(s.cost)}`;
       els.buy.disabled = !s.unlocked || v.coins < s.cost;
@@ -200,6 +202,17 @@ export class Hud {
     btn.disabled = v.prestigeGain <= 0;
     btn.addEventListener('click', () => this.cb.onPrestige());
     page.querySelector('.card')!.append(btn);
+    if (v.talents.length) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.innerHTML = `<h3>🌟 ${t('prestige.talents')}</h3>` + v.talents.map((tl) => {
+        const nm = t(tl.nameKey); const ds = t(tl.descKey);
+        return `<div class="ach"><div class="a-ico">${tl.route === 'click' ? '👆' : tl.route === 'auto' ? '🐾' : '✨'}</div>
+          <div style="flex:1"><div class="a-name">${nm === tl.nameKey ? tl.fallbackName : nm}${tl.count > 1 ? ` ×${tl.count}` : ''}</div>
+          <div class="a-desc">${ds === tl.descKey ? '' : ds}</div></div></div>`;
+      }).join('');
+      page.append(card);
+    }
   }
 
   renderSettings(s: SettingsView): void {
@@ -281,6 +294,32 @@ export class Hud {
     sec.style.display = opts.secondary ? '' : 'none';
     $('modal-overlay').classList.add('on');
     return new Promise((resolve) => { this.modalResolve = resolve; });
+  }
+  /** 专精二选一 / 天赋三选一：点卡即选，无取消（选完才能继续）。 */
+  showChoices(opts: { icon: string; title: string; body: string; options: ChoiceOption[] }): Promise<string> {
+    $('choice-ico').textContent = opts.icon;
+    $('choice-title').textContent = opts.title;
+    $('choice-body').textContent = opts.body;
+    const wrap = $('choice-cards');
+    wrap.innerHTML = '';
+    return new Promise((resolve) => {
+      for (const o of opts.options) {
+        const card = document.createElement('button');
+        card.className = 'choice-card';
+        card.dataset.choiceId = o.id;
+        card.innerHTML = `<div class="c-ico">${o.icon}</div>`
+          + (o.tag ? `<div class="c-tag">${o.tag}</div>` : '')
+          + `<h3></h3><p></p>`;
+        card.querySelector('h3')!.textContent = o.name;
+        card.querySelector('p')!.textContent = o.desc;
+        card.addEventListener('click', () => {
+          $('choice-overlay').classList.remove('on');
+          resolve(o.id);
+        });
+        wrap.append(card);
+      }
+      $('choice-overlay').classList.add('on');
+    });
   }
   private closeModal(primary: boolean): void {
     $('modal-overlay').classList.remove('on');
