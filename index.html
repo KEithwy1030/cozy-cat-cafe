@@ -61,9 +61,13 @@
   #banner .b-count{font-size:13px;font-weight:900;color:#ffe9a8;font-variant-numeric:tabular-nums}
 
   /* 激励按钮 */
-  #boost-bar{position:absolute;left:12px;top:12px;z-index:22;display:flex;flex-direction:column;gap:8px}
-  .boost-btn{background:var(--green);color:#fff;font-weight:900;font-size:14px;border-radius:999px;
-    padding:8px 16px;box-shadow:0 4px 0 #43714e,0 8px 16px rgba(90,55,25,.3);transition:transform .1s}
+  #boost-bar{position:absolute;left:8px;top:8px;z-index:22;display:flex;flex-direction:column;gap:6px;align-items:flex-start}
+  #boost-bar.boost-in{animation:boostIn .55s cubic-bezier(.2,1.3,.4,1)}
+  @keyframes boostIn{from{transform:translateX(-115%);opacity:0}}
+  #boost-note{background:rgba(74,50,32,.92);color:var(--cream);font-size:11.5px;font-weight:800;
+    border-radius:12px;padding:6px 10px;max-width:210px;line-height:1.35}
+  .boost-btn{background:rgba(95,158,110,.95);color:#fff;font-weight:900;font-size:12px;border-radius:999px;
+    padding:6px 12px;box-shadow:0 3px 0 #43714e,0 6px 12px rgba(90,55,25,.25);transition:transform .1s}
   .boost-btn:active{transform:translateY(3px);box-shadow:0 1px 0 #43714e}
   .boost-btn:disabled{background:#b9a888;box-shadow:0 4px 0 #8f7f63;cursor:default}
 
@@ -100,6 +104,14 @@
   .hire-btn:active{transform:translateY(2px);box-shadow:0 1px 0 #d17f97}
   .hire-btn:disabled{background:#eee2d2;color:#b39b7d;box-shadow:0 3px 0 #d8c6a8;cursor:default}
   .hire-btn.done{background:#cdeacb;color:#35603f;box-shadow:0 3px 0 #93c79b;cursor:default}
+  .buy-btn small,.hire-btn small,.big-btn small{display:block;font-size:10px;font-weight:900;opacity:.85;line-height:1.25}
+  /* 攒钱中：暖色虚线边+标注（能攒到），和真正不可用的灰分开 */
+  .buy-btn.saving:disabled,.hire-btn.saving:disabled{background:#fff3d6;color:#a9761f;
+    box-shadow:0 3px 0 #e0c184;outline:2px dashed #e0c184;outline-offset:-5px;cursor:default}
+  .buy-btn.unavailable:disabled,.hire-btn.unavailable:disabled{background:#e3ded6;color:#a49a8c;
+    box-shadow:0 3px 0 #c9c2b4;filter:saturate(.15);cursor:default}
+  .big-btn.saving:disabled{background:#fff3d6;color:#a9761f;box-shadow:0 4px 0 #e0c184;
+    outline:2px dashed #e0c184;outline-offset:-6px}
   .station.pop{animation:pop .35s ease}
   @keyframes pop{40%{transform:scale(1.045)}}
 
@@ -144,9 +156,15 @@
   #choice-overlay{z-index:85}
   .choice-modal{max-width:520px}
   .choice-cards{display:flex;gap:10px;margin-top:4px}
-  .choice-card{flex:1;background:#fff;border:3px solid var(--line);border-radius:18px;
-    padding:14px 10px;text-align:center;box-shadow:0 4px 0 var(--line);transition:transform .1s}
-  .choice-card:active{transform:translateY(3px);box-shadow:0 1px 0 var(--line)}
+  .choice-card{flex:1;background:#fff;border:3px solid var(--line);border-radius:18px;cursor:pointer;
+    padding:14px 10px;text-align:center;box-shadow:0 4px 0 var(--line);transition:transform .12s,border-color .12s,background .12s;min-height:120px}
+  .choice-card>*{pointer-events:none} /* 整卡都是点击面，子元素不吃事件 */
+  .choice-card:active{transform:scale(.98)}
+  .choice-card.picked{border-color:var(--gold);background:#fff6d8;transform:scale(1.03);
+    box-shadow:0 0 0 4px rgba(245,197,66,.5),0 6px 0 #c9931a}
+  .choice-card.dimmed{opacity:.45}
+  .choice-card .c-tap{margin-top:8px;font-size:11.5px;font-weight:900;color:var(--brown)}
+  .choice-card.picked .c-tap{color:var(--green);font-size:14px}
   .choice-card .c-ico{font-size:34px;line-height:1.2}
   .choice-card .c-tag{display:inline-block;background:var(--paper);color:var(--brown);
     border-radius:999px;padding:1px 10px;font-size:11.5px;font-weight:900;margin:4px 0}
@@ -170,11 +188,11 @@
     #panel{width:100%;max-width:none;flex:1;border-left:none;border-top:3px solid var(--line)}
     .station .s-ico{width:50px;height:50px;font-size:29px}
     .buy-btn,.hire-btn{min-width:96px}
-    #boost-bar{top:8px;left:8px}.boost-btn{font-size:12.5px;padding:7px 12px}
+    #boost-bar{top:8px;left:8px}.boost-btn{font-size:11.5px;padding:5px 11px}
     #tap-hint{font-size:12.5px;bottom:8px}
   }
 </style>
-  <script type="module" crossorigin src="./assets/index-COS8NHl-.js"></script>
+  <script type="module" crossorigin src="./assets/index-DpgbLp8H.js"></script>
 </head>
 <body>
 <div id="app">
