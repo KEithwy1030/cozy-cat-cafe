@@ -71,6 +71,10 @@ async function boot(): Promise<void> {
   const params = new URLSearchParams(location.search);
   const save = params.has('demo') ? null : loadSave();
   const meta: Meta = { ...defaultMeta(), ...(save?.meta ?? {}) };
+  // 语言优先级：URL ?lang=zh/en > 存档选择 > 浏览器语言（zh* 出中文，其余英文）
+  const urlLang = params.get('lang');
+  if (urlLang === 'zh' || urlLang === 'en') meta.lang = urlLang;
+  else if (!save?.meta?.lang) meta.lang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
   try { i18n.setLang(meta.lang); } catch { /* noop */ }
   const game = new Game(save?.state);
   track('session_start', { realSim: usingRealSim, returning: Boolean(save) });

@@ -17,8 +17,12 @@ export type Lang = 'en' | 'zh';
 const LANG_KEY = 'cozy-cat-cafe:lang';
 let current: Lang = 'en';
 try {
+  // 优先级：URL ?lang=zh/en > localStorage 存档 > 浏览器语言（zh* 中文，其余英文）
+  const urlLang = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('lang') : null;
   const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(LANG_KEY) : null;
-  if (saved === 'zh' || saved === 'en') current = saved;
+  if (urlLang === 'zh' || urlLang === 'en') current = urlLang;
+  else if (saved === 'zh' || saved === 'en') current = saved;
+  else if (typeof navigator !== 'undefined' && (navigator.language || '').toLowerCase().startsWith('zh')) current = 'zh';
 } catch { /* 默认英文 */ }
 
 const listeners = new Set<(lang: Lang) => void>();
