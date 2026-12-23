@@ -1,0 +1,200 @@
+// sim 适配隔离层：UI 只认这里的 ViewModel，sim 字段/id 只在这里出现。
+// 真 sim（src/sim/economy.ts）已落地：站点 id 为 milkSaucer/espresso/croissantOven/
+// cakeStand/matchaBar/iceCreamCart/rooftopTerrace/goldenCatStatue，UI/素材侧用
+// milk/espresso/croissant/cake/matcha/icecream/terrace/statue（station-<id>.png）。
+// 经 import.meta.glob 加载真 sim；万一缺失退回 simStub，游戏不崩。
+import { STATION_IDS, type StationId } from '../assets';
+import * as stub from './simStub';
+
+export const SIM_ID: Record<StationId, string> = {
+  milk: 'milkSaucer', espresso: 'espresso', croissant: 'croissantOven', cake: 'cakeStand',
+  matcha: 'matchaBar', icecream: 'iceCreamCart', terrace: 'rooftopTerrace', statue: 'goldenCatStatue',
+};
+
+type AnyState = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+interface SimApi { [k: string]: any } // eslint-disable-line @typescript-eslint/no-explicit-any
+
+export interface StationView {
+  id: StationId; level: number; manager: boolean;
+  cost: number; managerCost: number; output: number; unlocked: boolean; cooldown: number;
+}
+export interface UpgradeView { id: string; cost: number; owned: boolean; nameKey: string; descKey: string; fallbackName: string }
+export interface AchDefView { id: string; nameKey: string; descKey: string; fallbackName: string; progress: number; done: boolean }
+export interface StoryView { index: number; titleKey: string; text: Record<string, string> }
+export interface GameView {
+  coins: number; stars: number; perSecond: number; totalEarned: number; clicks: number;
+  boostLeftSec: number; rushLeftSec: number; pawLeftSec: number; nextEventInSec: number;
+  prestigeGain: number; stations: StationView[]; upgrades: UpgradeView[]; achievements: AchDefView[];
+}
+export interface TickOut {
+  event?: string; eventCoins: number; newAchievements: string[]; newStoryChapter: number;
+}
+
+let api: SimApi | null = null;
+export let usingRealSim = false;
+export async function initSim(): Promise<boolean> {
+  const loader = Object.values(import.meta.glob('../sim/economy.ts'))[0] as (() => Promise<unknown>) | undefined;
+  if (loader) {
+    try {
+      const mod = (await loader()) as SimApi;
+      if (typeof mod.createState === 'function') { api = mod; usingRealSim = true; }
+    } catch { /* 退回 stub */ }
+  }
+  return usingRealSim;
+}
+
+const num = (v: unknown, d = 0): number => (typeof v === 'number' && Number.isFinite(v) ? v : d);
+
+export class Game {
+  state: AnyState;
+  constructor(saved?: unknown) {
+    if (api) {
+      try {
+        if (typeof saved === 'string' && saved) this.state = api.deserialize(saved);
+        else if (saved && typeof saved === 'object') this.state = api.migrateSave(saved);
+        else this.state = api.createState();
+      } catch { this.state = api.createState(); }
+    } else {
+      this.state = stub.createState() as unknown as AnyState;
+      if (saved && typeof saved === 'object') Object.assign(this.state, saved);
+    }
+  }
+
+  view(): GameView {
+    const s = this.state;
+    if (!api) {
+      const st = s as unknown as stub.StubState;
+      const stations = STATION_IDS.map((id, i) => ({
+        id, level: st.stations[id].level, manager: st.stations[id].manager,
+        cost: stub.stationCost(st, id), managerCost: stub.managerCost(id),
+        output: stub.stationOutput(st, id),
+        unlocked: i === 0 || st.stations[id].level > 0 || st.stations[STATION_IDS[i - 1]].level > 0,
+        cooldown: 0,
+      }));
+      return {
+        coins: st.coins, stars: st.stars, perSecond: stub.perSecond(st),
+        totalEarned: st.totalEarned, clicks: st.clicks,
+        boostLeftSec: Math.max(0, (st.boostUntil - Date.now()) / 1000),
+        rushLeftSec: Math.max(0, (st.rushUntil - Date.now()) / 1000),
+        pawLeftSec: 0, nextEventInSec: 0, prestigeGain: stub.prestigeGain(st),
+        stations,
+        upgrades: stub.STUB_UPGRADES.map((u) => ({
+          id: u.id, cost: u.cost, owned: Boolean(st.upgrades[u.id]),
+          nameKey: `upgrade.${u.id}.name`, descKey: `upgrade.${u.id}.desc`, fallbackName: u.id,
+        })),
+        achievements: [],
+      };
+    }
+    const stations: StationView[] = STATION_IDS.map((id, i) => {
+      const simId = SIM_ID[id];
+      const raw = s.stations?.[simId] ?? { owned: 0, manager: false, manualCooldownSec: 0 };
+      const def = api!.STATION_BY_ID?.[simId];
+      const prev = i === 0 ? 1 : num(s.stations?.[SIM_ID[STATION_IDS[i - 1]]]?.owned);
+      return {
+        id, level: num(raw.owned), manager: Boolean(raw.manager),
+        cost: num(api!.stationCost?.(s, simId), num(def?.baseCost)),
+        managerCost: num(def?.managerCost),
+        output: num(api!.stationRawOutput?.(s, simId)),
+        unlocked: i === 0 || num(raw.owned) > 0 || prev > 0,
+        cooldown: num(raw.manualCooldownSec),
+      };
+    });
+    const ownedUp: string[] = Array.isArray(s.upgrades) ? s.upgrades : [];
+    const upgrades: UpgradeView[] = (api.UPGRADES ?? [])
+      .filter((u: AnyState) => ownedUp.includes(u.id)
+        || u.kind !== 'station'
+        || num(s.stations?.[u.stationId]?.owned) >= num(u.requiresOwned))
+      .map((u: AnyState) => ({
+        id: u.id, cost: num(u.cost), owned: ownedUp.includes(u.id),
+        nameKey: u.nameKey, descKey: u.descKey, fallbackName: u.name,
+      }))
+      .sort((a: UpgradeView, b: UpgradeView) => Number(a.owned) - Number(b.owned) || a.cost - b.cost);
+    const unlockedAch: string[] = Array.isArray(s.achievements) ? s.achievements : [];
+    const achievements: AchDefView[] = (api.ACHIEVEMENTS ?? []).map((a: AnyState) => {
+      const cur = num(api!.achievementMetricValue?.(s, a.metric));
+      return {
+        id: a.id, nameKey: a.nameKey, descKey: a.descKey, fallbackName: a.name,
+        progress: Math.min(1, cur / Math.max(1, num(a.threshold, 1))),
+        done: unlockedAch.includes(a.id) || cur >= num(a.threshold),
+      };
+    });
+    return {
+      coins: num(s.coins), stars: num(s.stars),
+      perSecond: num(api.autoCps?.(s)) * (s.timeSec < s.rushUntilSec ? 3 : 1),
+      totalEarned: num(s.allTimeLifetime), clicks: num(s.totalClicks),
+      boostLeftSec: Math.max(0, num(s.adBoostUntilSec) - num(s.timeSec)),
+      rushLeftSec: Math.max(0, num(s.rushUntilSec) - num(s.timeSec)),
+      pawLeftSec: Math.max(0, num(s.goldenPawUntilSec) - num(s.timeSec)),
+      nextEventInSec: Math.max(0, num(s.nextEventAtSec) - num(s.timeSec)),
+      prestigeGain: num(api.pendingStars?.(s)),
+      stations, upgrades, achievements,
+    };
+  }
+
+  storyChapters(): StoryView[] {
+    if (!api) return [];
+    return (api.STORY_CHAPTERS ?? []).map((c: AnyState, i: number) => ({
+      index: i, titleKey: c.titleKey, text: c.text ?? {},
+    }));
+  }
+  storyUnlockedIndex(): number { return api ? num(this.state.storyChapter, -1) : -1; }
+
+  lastClickCrit = false;
+  click(): number {
+    if (!api) { this.lastClickCrit = false; return stub.click(this.state as unknown as stub.StubState); }
+    try { const r = api.click(this.state); this.lastClickCrit = Boolean(r?.crit); return num(r?.gained); }
+    catch { this.lastClickCrit = false; return 0; }
+  }
+  /** 手动服务某站点（未雇店员时点图标），返回收益，冷却中为 0。 */
+  serve(id: StationId): number {
+    if (!api) return 0;
+    try {
+      const r = api.click(this.state, SIM_ID[id]);
+      return r?.blocked ? 0 : num(r?.gained);
+    } catch { return 0; }
+  }
+  tick(dt: number): TickOut {
+    if (!api) { stub.tick(this.state as unknown as stub.StubState, dt); return { eventCoins: 0, newAchievements: [], newStoryChapter: -1 }; }
+    try {
+      const r = api.tick(this.state, dt);
+      return {
+        event: r?.event, eventCoins: num(r?.eventCoins),
+        newAchievements: Array.isArray(r?.newAchievements) ? r.newAchievements : [],
+        newStoryChapter: num(r?.newStoryChapter, -1),
+      };
+    } catch { return { eventCoins: 0, newAchievements: [], newStoryChapter: -1 }; }
+  }
+  buyStation(id: StationId): boolean {
+    if (!api) return stub.buyStation(this.state as unknown as stub.StubState, id);
+    try { return Boolean(api.buyStation(this.state, SIM_ID[id])?.ok); } catch { return false; }
+  }
+  buyManager(id: StationId): boolean {
+    if (!api) return stub.buyManager(this.state as unknown as stub.StubState, id);
+    try { return Boolean(api.buyManager(this.state, SIM_ID[id])?.ok); } catch { return false; }
+  }
+  buyUpgrade(id: string): boolean {
+    if (!api) return stub.buyUpgrade(this.state as unknown as stub.StubState, id);
+    try { return Boolean(api.buyUpgrade(this.state, id)?.ok); } catch { return false; }
+  }
+  prestige(): number {
+    if (!api) return stub.prestige(this.state as unknown as stub.StubState);
+    try { const r = api.prestige(this.state); return r?.ok ? num(r.starsGained) : 0; } catch { return 0; }
+  }
+  offline(seconds: number): number {
+    if (!api) return stub.offlineEarnings(this.state as unknown as stub.StubState, seconds);
+    try { return num(api.offlineEarnings(this.state, seconds)?.coins); } catch { return 0; }
+  }
+  /** double=adDouble4h（2×/4h），instant=adInstant2h（2h 自动收益），rush 仅 stub。 */
+  boost(kind: 'double' | 'instant' | 'rush'): number {
+    if (!api) return stub.grantBoost(this.state as unknown as stub.StubState, kind);
+    if (kind === 'rush') return 0; // 真 sim 事件由 tick 触发，UI 不伪造
+    try { return num(api.grantBoost(this.state, kind === 'double' ? 'adDouble4h' : 'adInstant2h')); }
+    catch { return 0; }
+  }
+  serialize(): unknown {
+    try { return api ? api.serialize(this.state) : JSON.parse(JSON.stringify(this.state)); }
+    catch { return null; }
+  }
+  /** 仅 ?demo 截图用：塞一笔钱铺场。 */
+  debugSeed(coins: number): void { this.state.coins = num(this.state.coins) + coins; }
+}

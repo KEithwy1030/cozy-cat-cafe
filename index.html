@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<title>Cozy Cat Café — Idle Cat Café Tycoon</title>
+<meta name="description" content="Run the coziest cat café in town. Tap, hire cat staff, unlock stations and prestige for stars." />
+<style>
+  :root{
+    --cream:#fff8ee; --paper:#fff3d6; --ink:#4a3220; --ink-dim:#9a7a5c;
+    --brown:#8a5a3b; --red:#b5524a; --pink:#f2a7bb; --gold:#f5c542;
+    --green:#5f9e6e; --line:#e8cf9f; --panel:#fffaf0;
+    --font:"Baloo 2","Comic Sans MS","Chalkboard SE",ui-rounded,system-ui,sans-serif;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;overflow:hidden;background:#f3d3a7;color:var(--ink);
+    font-family:var(--font);user-select:none;-webkit-user-select:none;touch-action:manipulation}
+  button{font-family:var(--font);cursor:pointer;border:none}
+  #app{display:flex;flex-direction:column;height:100dvh}
+
+  /* ---------- 顶部计数器 ---------- */
+  #topbar{display:flex;align-items:center;gap:10px;padding:8px 14px;background:var(--brown);
+    color:var(--cream);box-shadow:0 3px 10px rgba(90,55,25,.35);z-index:30;flex-wrap:wrap}
+  #title{font-size:21px;font-weight:900;letter-spacing:.02em;margin-right:auto;white-space:nowrap}
+  .pill{display:flex;align-items:center;gap:6px;background:rgba(255,248,238,.16);
+    border:2px solid rgba(255,248,238,.35);border-radius:999px;padding:3px 14px 3px 8px;
+    font-weight:900;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .pill img{width:24px;height:24px;object-fit:contain}
+  .pill .ico{font-size:20px;line-height:1}
+  #coin-pill{font-size:20px;color:#ffe9a8}
+  #coin-pill.bump{animation:bump .25s ease}
+  @keyframes bump{40%{transform:scale(1.13)}}
+  #rate-pill{font-size:14px;color:#cdeacb}
+  #star-pill{font-size:16px;color:#ffe9a8}
+
+  /* ---------- 主区域 ---------- */
+  #main{flex:1;display:flex;min-height:0}
+  #stage{position:relative;flex:1;min-width:0;overflow:hidden;background:#f7e3c3}
+  #game{position:absolute;inset:0}
+  #game canvas{display:block;margin:auto}
+  #tap-zone{position:absolute;inset:0;z-index:10;cursor:pointer;touch-action:manipulation}
+  #tap-hint{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);z-index:11;
+    background:rgba(74,50,32,.72);color:var(--cream);border-radius:999px;padding:5px 16px;
+    font-weight:800;font-size:14px;pointer-events:none;animation:hintPulse 1.6s ease-in-out infinite;white-space:nowrap}
+  @keyframes hintPulse{50%{transform:translateX(-50%) scale(1.06)}}
+  .floater{position:absolute;z-index:20;pointer-events:none;font-weight:900;font-size:24px;
+    color:#b97d10;text-shadow:0 2px 0 #fff3d6,0 0 12px rgba(245,197,66,.8);
+    animation:floatUp .95s ease-out forwards;transform:translate(-50%,-50%)}
+  @keyframes floatUp{to{transform:translate(-50%,-190%) scale(1.15);opacity:0}}
+  .fly-coin{position:fixed;z-index:60;pointer-events:none;font-size:22px;
+    transition:all .65s cubic-bezier(.3,-0.2,.4,1);transform:translate(-50%,-50%)}
+
+  /* 事件横幅 */
+  #banner{position:absolute;top:14px;left:50%;transform:translate(-50%,-140%);z-index:25;
+    background:var(--red);color:#fff;border:3px solid #fff3d6;border-radius:18px;
+    padding:8px 22px;text-align:center;box-shadow:0 8px 24px rgba(90,55,25,.45);
+    transition:transform .45s cubic-bezier(.2,1.4,.4,1);max-width:92%}
+  #banner.on{transform:translate(-50%,0)}
+  #banner .b-title{font-size:21px;font-weight:900}
+  #banner .b-desc{font-size:13px;font-weight:700;opacity:.92}
+  #banner .b-count{font-size:13px;font-weight:900;color:#ffe9a8;font-variant-numeric:tabular-nums}
+
+  /* 激励按钮 */
+  #boost-bar{position:absolute;left:12px;top:12px;z-index:22;display:flex;flex-direction:column;gap:8px}
+  .boost-btn{background:var(--green);color:#fff;font-weight:900;font-size:14px;border-radius:999px;
+    padding:8px 16px;box-shadow:0 4px 0 #43714e,0 8px 16px rgba(90,55,25,.3);transition:transform .1s}
+  .boost-btn:active{transform:translateY(3px);box-shadow:0 1px 0 #43714e}
+  .boost-btn:disabled{background:#b9a888;box-shadow:0 4px 0 #8f7f63;cursor:default}
+
+  /* ---------- 右侧/下方面板 ---------- */
+  #panel{width:384px;max-width:44vw;display:flex;flex-direction:column;background:var(--panel);
+    border-left:3px solid var(--line);min-height:0}
+  #tabs{display:flex;background:var(--paper);border-bottom:3px solid var(--line)}
+  .tab{flex:1;padding:10px 2px;font-weight:900;font-size:13.5px;color:var(--ink-dim);
+    background:none;border-bottom:4px solid transparent;white-space:nowrap}
+  .tab.on{color:var(--red);border-bottom-color:var(--red);background:var(--panel)}
+  .tab .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--red);
+    margin-left:4px;vertical-align:super;visibility:hidden}
+  .tab .dot.on{visibility:visible}
+  #tab-body{flex:1;overflow-y:auto;padding:10px;min-height:0;scrollbar-width:thin}
+  .page{display:none}.page.on{display:block}
+
+  .station{display:flex;gap:10px;align-items:center;background:#fff;border:2.5px solid var(--line);
+    border-radius:18px;padding:9px 11px;margin-bottom:9px;box-shadow:0 3px 0 var(--line)}
+  .station.locked{opacity:.55;filter:saturate(.4)}
+  .station .s-ico{width:58px;height:58px;flex:none;border-radius:15px;display:flex;align-items:center;
+    justify-content:center;font-size:34px;position:relative;overflow:hidden}
+  .station .s-ico img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+  .station .s-mid{flex:1;min-width:0}
+  .station .s-name{font-weight:900;font-size:16px;line-height:1.15}
+  .station .s-desc{font-size:12px;color:var(--ink-dim);font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .station .s-meta{font-size:12.5px;font-weight:800;color:var(--green);font-variant-numeric:tabular-nums}
+  .station .s-btns{display:flex;flex-direction:column;gap:6px;flex:none}
+  .buy-btn{background:var(--gold);color:#6b4a08;font-weight:900;border-radius:13px;padding:7px 12px;
+    font-size:14.5px;box-shadow:0 3px 0 #c9931a;min-width:104px;font-variant-numeric:tabular-nums}
+  .buy-btn:active{transform:translateY(2px);box-shadow:0 1px 0 #c9931a}
+  .buy-btn:disabled{background:#e6d9bd;color:#a68f66;box-shadow:0 3px 0 #cbb98d;cursor:default}
+  .hire-btn{background:var(--pink);color:#7a2f45;font-weight:900;border-radius:13px;padding:6px 12px;
+    font-size:13px;box-shadow:0 3px 0 #d17f97;min-width:104px;font-variant-numeric:tabular-nums}
+  .hire-btn:active{transform:translateY(2px);box-shadow:0 1px 0 #d17f97}
+  .hire-btn:disabled{background:#eee2d2;color:#b39b7d;box-shadow:0 3px 0 #d8c6a8;cursor:default}
+  .hire-btn.done{background:#cdeacb;color:#35603f;box-shadow:0 3px 0 #93c79b;cursor:default}
+  .station.pop{animation:pop .35s ease}
+  @keyframes pop{40%{transform:scale(1.045)}}
+
+  .card{background:#fff;border:2.5px solid var(--line);border-radius:18px;padding:14px;margin-bottom:10px;
+    box-shadow:0 3px 0 var(--line)}
+  .card h3{margin:0 0 6px;font-size:17px}
+  .card p{margin:0 0 10px;font-size:13.5px;font-weight:700;color:var(--ink-dim);line-height:1.45}
+  .big-btn{background:var(--red);color:#fff;font-weight:900;font-size:16px;border-radius:15px;
+    padding:11px 22px;box-shadow:0 4px 0 #8c3a34;width:100%}
+  .big-btn:active{transform:translateY(3px);box-shadow:0 1px 0 #8c3a34}
+  .big-btn:disabled{background:#cbb98d;box-shadow:0 4px 0 #a68f66;cursor:default}
+  .ghost-btn{background:none;color:var(--ink-dim);font-weight:900;font-size:14px;padding:9px 18px;width:100%}
+  .ach{display:flex;gap:10px;align-items:center;padding:8px 4px;border-bottom:2px dashed var(--line)}
+  .ach:last-child{border-bottom:none}
+  .ach .a-ico{font-size:28px;width:44px;text-align:center;flex:none}
+  .ach.locked{opacity:.5;filter:grayscale(.7)}
+  .ach .a-name{font-weight:900;font-size:14.5px}
+  .ach .a-desc{font-size:12px;color:var(--ink-dim);font-weight:700}
+  .bar{height:9px;border-radius:99px;background:#f0e2c4;overflow:hidden;margin-top:4px}
+  .bar>i{display:block;height:100%;background:var(--green);border-radius:99px;transition:width .4s}
+  .set-row{display:flex;align-items:center;justify-content:space-between;padding:11px 2px;
+    border-bottom:2px dashed var(--line);font-weight:900;font-size:15px}
+  .set-row:last-child{border-bottom:none}
+  .toggle{background:#e6d9bd;color:var(--ink-dim);border-radius:999px;padding:6px 18px;font-weight:900;min-width:74px}
+  .toggle.on{background:var(--green);color:#fff}
+  select{font-family:var(--font);font-weight:900;font-size:14px;border:2.5px solid var(--line);
+    border-radius:11px;padding:6px 10px;background:#fff;color:var(--ink)}
+
+  /* ---------- 弹窗 / toast ---------- */
+  .overlay{position:fixed;inset:0;z-index:80;background:rgba(74,50,32,.55);display:none;
+    align-items:center;justify-content:center;padding:18px}
+  .overlay.on{display:flex}
+  .modal{background:var(--cream);border:3.5px solid var(--brown);border-radius:24px;max-width:400px;
+    width:100%;padding:24px 22px;text-align:center;box-shadow:0 18px 44px rgba(0,0,0,.35);
+    animation:modalIn .35s cubic-bezier(.2,1.4,.4,1)}
+  @keyframes modalIn{from{transform:scale(.8) translateY(30px);opacity:0}}
+  .modal .m-ico{font-size:54px;line-height:1.1}
+  .modal h2{margin:6px 0;font-size:23px}
+  .modal p{margin:0 0 16px;font-weight:700;color:var(--ink-dim);line-height:1.5;font-size:14.5px}
+  .modal .big-btn{margin-bottom:8px}
+  #toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,90px);z-index:90;
+    background:var(--ink);color:var(--cream);font-weight:900;font-size:15px;border-radius:999px;
+    padding:10px 24px;box-shadow:0 10px 26px rgba(0,0,0,.35);transition:transform .4s cubic-bezier(.2,1.4,.4,1);
+    max-width:92vw;text-align:center;pointer-events:none}
+  #toast.on{transform:translate(-50%,0)}
+
+  /* ---------- 手机 ---------- */
+  @media (max-width:760px){
+    #topbar{flex-wrap:nowrap;gap:6px;padding:7px 10px}
+    #title{font-size:15px}
+    .pill{padding:2px 10px 2px 6px;gap:4px}.pill img{width:19px;height:19px}
+    #coin-pill{font-size:15px}#rate-pill{font-size:11.5px}#star-pill{font-size:13px}
+    #main{flex-direction:column}
+    #stage{flex:none;height:41dvh}
+    #panel{width:100%;max-width:none;flex:1;border-left:none;border-top:3px solid var(--line)}
+    .station .s-ico{width:50px;height:50px;font-size:29px}
+    .buy-btn,.hire-btn{min-width:96px}
+    #boost-bar{top:8px;left:8px}.boost-btn{font-size:12.5px;padding:7px 12px}
+    #tap-hint{font-size:12.5px;bottom:8px}
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div id="title">🐱 Cozy Cat Café</div>
+    <div class="pill" id="coin-pill"><img src="assets/icon-coin.webp" alt="" onerror="this.outerHTML='<span class=ico>🪙</span>'"><span id="coins">0</span></div>
+    <div class="pill" id="rate-pill"><span id="rate">0/sec</span></div>
+    <div class="pill" id="star-pill"><img src="assets/icon-star.webp" alt="" onerror="this.outerHTML='<span class=ico>⭐</span>'"><span id="stars">0</span></div>
+  </header>
+  <div id="main">
+    <section id="stage">
+      <div id="game"></div>
+      <div id="tap-zone"></div>
+      <div id="boost-bar">
+        <button class="boost-btn" id="boost-double"></button>
+        <button class="boost-btn" id="boost-instant"></button>
+      </div>
+      <div id="banner"><div class="b-title"></div><div class="b-desc"></div><div class="b-count"></div></div>
+      <div id="event-timer" style="position:absolute;right:12px;top:12px;z-index:22;background:rgba(74,50,32,.72);color:#ffe9a8;border-radius:999px;padding:5px 14px;font-weight:900;font-size:13px;font-variant-numeric:tabular-nums;pointer-events:none"></div>
+      <div id="tap-hint"></div>
+    </section>
+    <aside id="panel">
+      <nav id="tabs"></nav>
+      <div id="tab-body">
+        <div class="page" id="page-shop"></div>
+        <div class="page" id="page-upgrades"></div>
+        <div class="page" id="page-achievements"></div>
+        <div class="page" id="page-prestige"></div>
+        <div class="page" id="page-settings"></div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<div class="overlay" id="modal-overlay">
+  <div class="modal">
+    <div class="m-ico" id="modal-ico">🐱</div>
+    <h2 id="modal-title"></h2>
+    <p id="modal-body"></p>
+    <button class="big-btn" id="modal-primary"></button>
+    <button class="ghost-btn" id="modal-secondary"></button>
+  </div>
+</div>
+<div id="toast"></div>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>
