@@ -17,6 +17,7 @@ const EN: Record<string, string> = {
   'station.terrace.name': 'Sunny Terrace', 'station.terrace.desc': 'Naps with a view',
   'station.statue.name': 'Golden Cat Statue', 'station.statue.desc': 'It waves. Money follows.',
   'boost.double': '▶ 2× income · 4h', 'boost.instant': '▶ Instant 2h coins',
+  'ads.unlock.toast': '🎉 Boosts unlocked! Watch an ad / share for 2× income or instant coins',
   'boost.active': '2× income · {n} left', 'boost.shared': 'Thanks for sharing! Reward granted 🎉',
   'boost.cancelled': 'Share cancelled — no reward this time',
   'boost.copied': 'Link copied! Reward granted 🎉',

@@ -74,7 +74,7 @@ const DICT: Record<string, Entry> = {
   'ui.perTap': ['{amount}/tap', '{amount}/点'],
   'ui.totalPerSecond': ['Income: {amount}/sec', '收入 {amount}/秒'],
   'ui.notEnough': ['Not enough coins', '金币不够'],
-  'ui.tapHint': ['Tap the counter to earn coins!', '点柜台赚金币！'],
+  'ui.tapHint': ['Tap the customers in line to earn coins!', '点排队的顾客赚金币！'],
   'ui.loading': ['Brewing…', '冲泡中…'],
   'ui.saved': ['Saved', '已保存'],
   'ui.new': ['NEW', '新'],
@@ -254,7 +254,7 @@ const DICT: Record<string, Entry> = {
   'settings.credits': ['Made with love and cat hair.', '用爱与猫毛制作。'],
 
   // ---------- 教程 / 提示 / 确认 ----------
-  'tutorial.tap': ['Tap anywhere on the counter to earn your first coins.', '点柜台任意位置，赚你的第一笔金币。'],
+  'tutorial.tap': ['Tap the customers lining up to earn your first coins.', '点排队的顾客，赚你的第一笔金币。'],
   'tutorial.buy': ['Buy your first station — it earns even while you relax.', '买下第一个站点，它会在你休息时也赚钱。'],
   'tutorial.hire': ['Hire a cat and the station runs itself.', '雇一只猫，站点就能自动运转。'],
   'tutorial.prestige': ['Prestige to earn stars and grow faster next time.', '声望重置获得星星，下次成长更快。'],
@@ -281,6 +281,7 @@ const DICT: Record<string, Entry> = {
   'station.terrace.name': ['Sunny Terrace', '阳光露台'], 'station.terrace.desc': ['Naps with a view', '带风景的午睡'],
   'station.statue.name': ['Golden Cat Statue', '金猫雕像'], 'station.statue.desc': ['It waves. Money follows.', '它招手，钱就来。'],
   'boost.double': ['▶ 2× income · 4h', '▶ 2× 收入 · 4 小时'],
+  'ads.unlock.toast': ['🎉 Boosts unlocked! Watch an ad / share for 2× income or instant coins', '🎉 加速已解锁！看广告/分享可得 2× 收入或立得金币'],
   'boost.instant': ['▶ Instant 2h coins', '▶ 立得 2 小时金币'],
   'boost.shared': ['Thanks for sharing! Reward granted 🎉', '感谢分享！奖励已发放 🎉'],
   'boost.copied': ['Link copied! Reward granted 🎉', '链接已复制！奖励已发放 🎉'],
@@ -398,6 +399,28 @@ const DICT: Record<string, Entry> = {
   'talent.eventMagnet.name': ['Event Magnet', '事件磁铁'], 'talent.eventMagnet.desc': ['Special events happen 35% more often per stack.', '特别事件每层频繁 35%。'],
   'talent.longEvents.name': ['Longer Parties', '派对延长'], 'talent.longEvents.desc': ['Rush Hour and Golden Paw last 60% longer per stack.', '早高峰与黄金猫爪每层延长 60%。'],
   'talent.vipFeast.name': ['VIP Feast', '贵宾盛宴'], 'talent.vipFeast.desc': ['VIP tips +100% per stack, and every VIP visit starts a mini Rush Hour.', '贵宾小费每层 +100%，且每次贵宾到访都会开启一小段早高峰。'],
+
+  // ---------- 目标梯子（HUD 常驻，首分钟教学主线） ----------
+  'goal.label': ['🎯 Goal {n}/{total}', '🎯 目标 {n}/{total}'],
+  'goal.tap.title': ['Serve the customers in line', '招呼排队的顾客'],
+  'goal.tap.reward': ['Earn your first coins 🪙', '赚到第一笔金币 🪙'],
+  'goal.buyFirst.title': ['Save {cost} 🪙 and buy {station}', '攒 {cost} 🪙 买下{station}'],
+  'goal.buyFirst.reward': ['Then tap its icon to serve guests for coins', '之后点它的图标服务客人赚钱'],
+  'goal.hire.title': ['Save {cost} 🪙 and hire your first cat', '攒 {cost} 🪙 雇第一只猫店员'],
+  'goal.hire.reward': ['The station then earns on its own — even offline', '站点从此自动赚钱，离线也赚'],
+  'goal.second.title': ['Open a second station: {station} ({cost} 🪙)', '开第二个站点：{station}（{cost} 🪙）'],
+  'goal.second.reward': ['More stations = coins from everywhere', '站点越多，来钱的路子越多'],
+  'goal.expand.title': ['Grow to {n} station types', '把站点扩到 {n} 种'],
+  'goal.expand.reward': ['Newer stations earn far more per second', '越新的站点每秒赚得越多'],
+  'goal.prestige.title': ['Prestige for Cozy Stars ⭐', '声望重置，拿暖心星星 ⭐'],
+  'goal.prestige.reward': ['+{n} ★ ready · each star = +10% income forever', '可得 +{n} ★ · 每颗星永久 +10% 收入'],
+  'goal.prestige.rewardLocked': ['Keep earning this run to unlock your first star (+10% income forever)', '本轮继续赚钱，解锁第一颗星（永久 +10% 收入）'],
+  'goal.done.title': ['All goals done — a legendary café! 🏆', '目标全完成，猫咖已成传说！🏆'],
+  'goal.done.reward': ['Keep growing: prestige again for more stars', '继续变强：再次声望拿更多星星'],
+  'goal.complete': ['🎉 Goal complete: {title}', '🎉 目标完成：{title}'],
+  'goal.ready': ['Ready! Tap the glowing button 👇', '攒够了！点发光的按钮 👇'],
+  'goal.progressCoins': ['{cur} / {target} 🪙', '{cur} / {target} 🪙'],
+  'goal.progressCount': ['{cur} / {target}', '{cur} / {target}'],
 };
 
 // 站点序号别名 station.1.* … station.8.*（与 slug 键同值）

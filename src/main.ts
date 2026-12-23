@@ -272,8 +272,9 @@ async function boot(): Promise<void> {
         icon: '🗑️', title: t('settings.reset'), body: t('settings.resetConfirm'),
         primary: t('common.confirm'), secondary: t('common.cancel'),
       });
-      if (ok) { track('save_reset'); localStorage.removeItem(SAVE_KEY); location.reload(); }
+      if (ok) { track('save_reset'); localStorage.removeItem(SAVE_KEY); localStorage.removeItem('cozy-cat-cafe:tutorial-done'); location.reload(); }
     },
+    onGoalComplete: (stageId) => { sfx('milestone'); track('goal_complete', { stage: stageId }); },
   });
 
   // ---------- 里程碑 ----------

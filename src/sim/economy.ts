@@ -22,6 +22,45 @@ import type {
   TickResult,
   UpgradeDef,
 } from './types.ts';
+// ---------- 点按目标规则（场景判定 + 经济结算共用） ----------
+// 点中排队顾客 = 全额；点柜台/猫/空处 = missFactor 折且断 combo，引导点对目标。
+// 金色顾客：第 10 位首现，之后每 25 位一位，x10。Combo 连点攒链 +0.8%/链（封顶
+// +32%），停手 tick 衰减；链跨 25 触发 8 秒 mini Rush（x3），首店员前有小高潮。
+export const TAP_RULES = {
+  missFactor: 0.4,
+  goldenFactor: 10,
+  goldenFirstAt: 10,
+  goldenEvery: 25,
+  comboPerChain: 0.008,
+  comboCapChain: 40,
+  comboDecayBase: 0.5,
+  comboDecayRate: 0.08,
+  comboRushAt: 25,
+  comboRushSec: 8,
+} as const;
+
+/** 场景在 pointerdown 捕获阶段先判点中谁，click() 消费判定结算。
+ *  无判定（平衡 bot / 非场景调用）默认点中普通顾客，bot 口径不变。 */
+export interface TapVerdict { hit: boolean; golden: boolean; at: number }
+let pendingVerdict: TapVerdict | null = null;
+export function setTapVerdict(v: TapVerdict): void { pendingVerdict = v; }
+// Served-guest counter for the golden/combo schedule. Kept as an extra field
+// on the state object (schema stays v1; JSON save/load carries it, old saves
+// default to 0) so manual station serves don't waste golden slots in bots.
+function serveCount(state: GameState): number {
+  return (state as unknown as { serveCount?: number }).serveCount ?? 0;
+}
+function bumpServeCount(state: GameState): number {
+  const n = serveCount(state) + 1;
+  (state as unknown as { serveCount?: number }).serveCount = n;
+  return n;
+}
+function takeTapVerdict(now: number = Date.now()): TapVerdict | null {
+  const v = pendingVerdict;
+  pendingVerdict = null;
+  return v && now - v.at < 600 ? v : null;
+}
+
 
 export const BALANCE = {
   costGrowth: 1.15,
@@ -29,9 +68,11 @@ export const BALANCE = {
   milestoneMultiplier: 2,
   managerCostMultiple: 20,
   clickBase: 1,
-  /** Tap crit: small chance of a big payout — the moment-to-moment juice. */
+  /** Tap crit: small chance of a big payout — the moment-to-moment juice.
+   *  x5 (was x7): golden guest + combo now carry part of the tap upside,
+   *  so total tap income stays near the original curve (balance bot). */
   clickCritChance: 0.05,
-  clickCritMultiplier: 7,
+  clickCritMultiplier: 5,
   /** Manual serve pays 1 second of station output, then cools down 4s,
    *  so a hand-served station runs at ~25% of its automated rate. Hiring
    *  the cat manager is therefore a real quadrupling, not just convenience. */
@@ -601,23 +642,50 @@ export function cheapestNextPurchase(state: GameState): number {
 export function click(state: GameState, stationId?: StationId, rng: () => number = Math.random): ClickResult {
   if (stationId === undefined) {
     state.tapFrenzy = Math.min(60, state.tapFrenzy + 1);
+    // Target matters: the scene verdict says whether this tap hit a queued
+    // guest (full pay, golden guest x10) or the counter/cat/empty floor
+    // (missFactor, chain breaks). No verdict (bots) = hit a normal guest,
+    // with golden guests on the same schedule the scene spawns them.
+    const verdict = takeTapVerdict();
+    const hit = verdict ? verdict.hit : true;
+    const serveNo = bumpServeCount(state);
+    const golden = hit && (verdict ? verdict.golden
+      : serveNo === TAP_RULES.goldenFirstAt
+        || (serveNo > TAP_RULES.goldenFirstAt
+          && (serveNo - TAP_RULES.goldenFirstAt) % TAP_RULES.goldenEvery === 0));
+    // Combo chain (tapCombo): +1 per guest served, decays in tick, a miss
+    // knocks 2 off. Pays +0.8%/chain capped +32%; crossing 25 fires an 8s
+    // mini Rush so the first minutes have a climax before the first manager.
+    const prevChain = state.tapCombo;
+    state.tapCombo = hit ? state.tapCombo + 1 : Math.max(0, state.tapCombo - 2);
+    const crossed = Math.floor(prevChain / TAP_RULES.comboRushAt)
+      < Math.floor(state.tapCombo / TAP_RULES.comboRushAt);
+    let combo = crossed || golden;
+    if (crossed) {
+      state.rushUntilSec = Math.max(state.rushUntilSec, state.timeSec + TAP_RULES.comboRushSec);
+    }
+    const comboMult = 1 + Math.min(state.tapCombo, TAP_RULES.comboCapChain) * TAP_RULES.comboPerChain;
     const critChance = Math.min(0.5,
       BALANCE.clickCritChance + 0.04 * talentCount(state, 'heavyPaws'));
-    const crit = rng() < critChance;
+    const crit = hit && rng() < critChance;
     const value = clickValue(state);
-    let amount = value * (crit ? BALANCE.clickCritMultiplier : 1);
-    // Combo Claws: every 25th tap pays a bonus burst of tap value.
-    let combo = false;
+    let amount = value * comboMult
+      * (hit ? 1 : TAP_RULES.missFactor)
+      * (crit ? BALANCE.clickCritMultiplier : 1);
+    if (golden) {
+      // Golden pays x10 of the un-rushed tap value: stacking x10 on Rush x3/x4
+      // made the event route run away from click/auto (balance bot).
+      const pawMult = state.timeSec < state.goldenPawUntilSec
+        ? (hasUpgrade(state, 'goldenPawPlus') ? 15 : BALANCE.goldenPawMultiplier) : 1;
+      amount += value * comboMult * (TAP_RULES.goldenFactor - 1) / (rushMultiplier(state) * pawMult);
+    }
+    // Combo Claws talent: every 25th served guest pays a bonus burst.
     const comboStacks = talentCount(state, 'comboClaws');
-    if (comboStacks > 0) {
-      state.tapCombo += 1;
-      if (state.tapCombo >= 25) {
-        state.tapCombo = 0;
-        combo = true;
-        amount += value * 6 * comboStacks
-          + potentialCps(state) * 0.8 * comboStacks
-            * baseMultiplier(state) * rushMultiplier(state);
-      }
+    if (hit && serveNo % TAP_RULES.comboRushAt === 0 && comboStacks > 0) {
+      combo = true;
+      amount += value * 6 * comboStacks
+        + potentialCps(state) * 0.8 * comboStacks
+          * baseMultiplier(state) * rushMultiplier(state);
     }
     // Specialization links: Warm Refill pays per tap, Golden Crust per crit.
     for (const s of STATIONS) {
@@ -746,6 +814,12 @@ export function tick(
   state.timeSec += dtSec;
   state.lastSeenEpochMs = nowEpochMs;
   if (state.tapFrenzy > 0) state.tapFrenzy = Math.max(0, state.tapFrenzy - 0.5 * dtSec);
+  // Combo chain decay: sustained ~1.5 taps/s settles near chain 12 (+10%),
+  // fast tapping climbs toward the +32% cap, stopping breaks it in seconds.
+  if (state.tapCombo > 0) {
+    state.tapCombo = Math.max(0,
+      state.tapCombo - dtSec * (TAP_RULES.comboDecayBase + state.tapCombo * TAP_RULES.comboDecayRate));
+  }
   for (const s of STATIONS) {
     const st = state.stations[s.id];
     if (st.manualCooldownSec > 0) st.manualCooldownSec = Math.max(0, st.manualCooldownSec - dtSec);

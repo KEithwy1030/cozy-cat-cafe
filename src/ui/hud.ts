@@ -2,6 +2,7 @@
 // 弹窗（离线/故事/声望确认）、飘字与金币飞向计数器。文案全走 t(key)。
 import { ASSET_PATHS, STATION_VISUAL } from '../assets';
 import type { GameView } from './simAdapter';
+import { adsUnlocked } from './ads';
 
 export type TFn = (key: string, vars?: Record<string, string | number>) => string;
 export interface HudCallbacks {
@@ -15,6 +16,8 @@ export interface HudCallbacks {
   onToggleSound(): void;
   onToggleMusic(): void;
   onReset(): void;
+  /** 目标梯子某一级完成（音效/埋点钩子，可选）。 */
+  onGoalComplete?(stageId: string): void;
 }
 
 export function fmt(n: number): string {
@@ -38,17 +41,46 @@ export interface AchView { id: string; icon: string; name: string; desc: string;
 export interface ChoiceOption { id: string; icon: string; tag?: string; name: string; desc: string }
 export interface SettingsView { lang: string; sound: boolean; music: boolean }
 
+interface GoalState {
+  index: number; id: string; title: string; reward: string;
+  frac: number; progress: string; ready: boolean;
+  tutorialKey?: string; target: HTMLElement | null;
+}
+const GOAL_IDS = ['tap', 'buyFirst', 'hire', 'second', 'expand', 'prestige', 'done'];
+const TUTORIAL_DONE_KEY = 'cozy-cat-cafe:tutorial-done';
+function loadTutorialDone(): string[] {
+  try {
+    const raw = localStorage.getItem(TUTORIAL_DONE_KEY);
+    const arr: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string') : [];
+  } catch { return []; }
+}
+function saveTutorialDone(done: Set<string>): void {
+  try { localStorage.setItem(TUTORIAL_DONE_KEY, JSON.stringify([...done])); } catch { /* 忽略 */ }
+}
+
 export class Hud {
   private stationEls = new Map<string, { root: HTMLElement; meta: HTMLElement; buy: HTMLButtonElement; hire: HTMLButtonElement; name: HTMLElement; desc: HTMLElement }>();
   private toastTimer = 0;
+  private adsShown: boolean | null = null; // null=首帧未判（老存档直接显示不弹提示）
   private modalResolve: ((primary: boolean) => void) | null = null;
+  // 目标梯子状态
+  private lastView: GameView | null = null;
+  private goalIndex = -1; // -1=尚未首渲染（不庆祝存档进度）
+  private goalTitle = '';
+  private goalReady = false;
+  private glowEl: HTMLElement | null = null;
+  private prestigeStarsBase: number | null = null;
+  private tutorialDone = new Set<string>(loadTutorialDone());
 
   constructor(private t: TFn, private cb: HudCallbacks) {
+    this.buildGoalBar();
     this.buildTabs();
     $('boost-double').addEventListener('click', () => cb.onBoost('double'));
     $('boost-instant').addEventListener('click', () => cb.onBoost('instant'));
     $('modal-primary').addEventListener('click', () => this.closeModal(true));
     $('modal-secondary').addEventListener('click', () => this.closeModal(false));
+    $('boost-bar').style.display = 'none'; // 首帧 render 前先藏，防广告按钮闪现首屏
     this.refreshStaticText();
   }
 
@@ -66,6 +98,7 @@ export class Hud {
       els.name.textContent = t(`station.${id}.name`);
       els.desc.textContent = t(`station.${id}.desc`);
     }
+    if (this.lastView) this.renderGoal(this.lastView); // 语言切换时目标条/气泡跟着换
   }
 
   private buildTabs(): void {
@@ -100,6 +133,14 @@ export class Hud {
     const dbl = $('boost-double') as HTMLButtonElement;
     if (v.boostLeftSec > 0) { dbl.disabled = true; dbl.textContent = t('boost.active', { n: fmtTime(v.boostLeftSec) }); }
     else if (dbl.disabled) { dbl.disabled = false; dbl.textContent = t('boost.double'); }
+    // 广告/激励按钮首局隐藏：雇到第一个店员才出现并轻提示用途（延迟避开入职 toast）
+    const unlocked = adsUnlocked(v.stations);
+    if (unlocked !== this.adsShown) {
+      $('boost-bar').style.display = unlocked ? '' : 'none';
+      if (unlocked && this.adsShown === false)
+        setTimeout(() => this.toast(t('ads.unlock.toast')), 2700);
+      this.adsShown = unlocked;
+    }
 
     const shop = $('page-shop');
     for (const s of v.stations) {
@@ -143,6 +184,8 @@ export class Hud {
         els.hire.disabled = s.level === 0 || v.coins < s.managerCost;
       }
     }
+    this.lastView = v;
+    this.renderGoal(v);
   }
 
   popStation(id: string): void {
@@ -233,6 +276,236 @@ export class Hud {
     page.querySelector('#set-sound')!.addEventListener('click', () => this.cb.onToggleSound());
     page.querySelector('#set-music')!.addEventListener('click', () => this.cb.onToggleMusic());
     page.querySelector('#set-reset')!.addEventListener('click', () => this.cb.onReset());
+  }
+
+  // ---------- 目标梯子 + 教学气泡 ----------
+  // 梯子 6 级：点柜台 → 买暖牛奶 → 雇第一只猫 → 开第二个站点 → 扩到 4 种 → 声望。
+  // 全部数字实时读 GameView（sim 状态），进度条不写死；完成自动庆祝并顶上下一级。
+  private buildGoalBar(): void {
+    if (document.getElementById('goal-bar')) return;
+    const style = document.createElement('style');
+    style.textContent = `
+      #goal-bar{display:flex;align-items:center;gap:10px;padding:6px 14px;flex:none;
+        background:var(--paper);border-bottom:3px solid var(--line);z-index:29}
+      #goal-bar.pop{animation:goalPop .45s ease}
+      @keyframes goalPop{35%{transform:scale(1.025);background:#ffe9a8}}
+      .goal-main{flex:1;min-width:0}
+      .goal-line{display:flex;gap:8px;align-items:baseline;white-space:nowrap;overflow:hidden}
+      #goal-label{font-weight:900;color:var(--red);font-size:13px;flex:none}
+      #goal-title{font-weight:900;font-size:15.5px;overflow:hidden;text-overflow:ellipsis}
+      #goal-bar.ready #goal-title{color:var(--green)}
+      #goal-progress{margin-left:auto;font-weight:900;color:var(--brown);flex:none;
+        font-size:13.5px;font-variant-numeric:tabular-nums}
+      .goal-sub{display:flex;gap:10px;align-items:center;margin-top:3px}
+      .goal-track{flex:1;min-width:56px;height:10px;background:#f0e2c4;border-radius:99px;overflow:hidden}
+      #goal-fill{height:100%;width:0;border-radius:99px;transition:width .35s;
+        background:linear-gradient(90deg,var(--gold),var(--green))}
+      #goal-reward{font-size:12.5px;font-weight:800;color:var(--ink-dim);
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:62%}
+      #tutorial-bubble{position:fixed;z-index:70;display:none;max-width:min(252px,74vw);
+        background:var(--ink);color:var(--cream);font-weight:800;font-size:13.5px;line-height:1.35;
+        border-radius:14px;padding:8px 12px;pointer-events:none;
+        box-shadow:0 8px 22px rgba(74,50,32,.4)}
+      #tutorial-bubble.on{display:block;animation:bubbleBob 1.15s ease-in-out infinite}
+      #tutorial-bubble::after{content:'';position:absolute;left:var(--arrow-x,50%);bottom:-7px;
+        transform:translateX(-50%);border:8px solid transparent;border-bottom:none;
+        border-top-color:var(--ink)}
+      #tutorial-bubble.below::after{bottom:auto;top:-7px;border-top:none;
+        border-bottom:8px solid var(--ink)}
+      @keyframes bubbleBob{50%{margin-top:-6px}}
+      .goal-glow{outline:3px solid var(--gold)!important;outline-offset:2px;
+        animation:goalGlow .85s ease-in-out infinite}
+      @keyframes goalGlow{50%{outline-color:var(--red);
+        box-shadow:0 0 0 5px rgba(245,197,66,.55)}}
+      .goal-confetti{position:fixed;z-index:95;pointer-events:none;font-size:20px;
+        animation:confettiFall 1.15s ease-in forwards}
+      @keyframes confettiFall{to{transform:translate(var(--dx),96px) rotate(170deg);opacity:0}}
+      @media (max-width:760px){
+        #goal-bar{padding:5px 10px;gap:7px}
+        #goal-label{font-size:11.5px}#goal-title{font-size:13.5px}
+        #goal-progress{font-size:12px}#goal-reward{font-size:11.5px;max-width:58%}
+      }`;
+    document.head.append(style);
+    const bar = document.createElement('div');
+    bar.id = 'goal-bar';
+    bar.innerHTML = `<div class="goal-main">
+      <div class="goal-line"><span id="goal-label"></span><span id="goal-title"></span>
+      <span id="goal-progress"></span></div>
+      <div class="goal-sub"><div class="goal-track"><div id="goal-fill"></div></div>
+      <span id="goal-reward"></span></div></div>`;
+    $('topbar').after(bar); // 顶部常驻、占布局高度，不遮挡点按区
+    const bubble = document.createElement('div');
+    bubble.id = 'tutorial-bubble';
+    document.body.append(bubble);
+    window.addEventListener('resize', () => { if (this.lastView) this.renderGoal(this.lastView); });
+  }
+
+  private computeGoal(v: GameView): GoalState {
+    const t = this.t;
+    const owned = v.stations.filter((s) => s.level > 0);
+    const nextNew = v.stations.find((s) => s.level === 0);
+    const coinsGoal = (cost: number) => ({
+      frac: cost > 0 ? Math.min(1, v.coins / cost) : 1,
+      progress: t('goal.progressCoins', { cur: fmt(Math.min(v.coins, cost)), target: fmt(cost) }),
+      ready: v.coins >= cost,
+    });
+    const shopTarget = (el: HTMLElement | undefined, ready: boolean): HTMLElement | null => {
+      if (!ready) return $('tap-zone'); // 还没攒够：箭头指回柜台赚钱
+      if (!$('page-shop').classList.contains('on'))
+        return document.querySelector<HTMLElement>('.tab[data-tab="shop"]');
+      return el ?? null;
+    };
+    // 1 点柜台赚第一笔
+    if (v.clicks < 1) return {
+      index: 0, id: 'tap', title: t('goal.tap.title'), reward: t('goal.tap.reward'),
+      frac: 0, progress: t('goal.progressCount', { cur: 0, target: 1 }), ready: false,
+      tutorialKey: 'tutorial.tap', target: $('tap-zone'),
+    };
+    // 2 攒够买第一个站点（暖牛奶）
+    const first = v.stations[0];
+    if (first && first.level === 0) {
+      const g = coinsGoal(first.cost);
+      return {
+        index: 1, id: 'buyFirst',
+        title: t('goal.buyFirst.title', { cost: fmt(first.cost), station: t(`station.${first.id}.name`) }),
+        reward: g.ready ? t('goal.ready') : t('goal.buyFirst.reward'),
+        ...g, tutorialKey: 'tutorial.buy',
+        target: shopTarget(this.stationEls.get(first.id)?.buy, g.ready),
+      };
+    }
+    // 3 雇第一个店员（已拥有的站点里最便宜的猫）
+    if (!v.stations.some((s) => s.manager)) {
+      const cand = owned.filter((s) => !s.manager)
+        .sort((a, b) => a.managerCost - b.managerCost)[0] ?? first;
+      const g = coinsGoal(cand.managerCost);
+      return {
+        index: 2, id: 'hire',
+        title: t('goal.hire.title', { cost: fmt(cand.managerCost) }),
+        reward: g.ready ? t('goal.ready') : t('goal.hire.reward'),
+        ...g, tutorialKey: 'tutorial.hire',
+        target: shopTarget(this.stationEls.get(cand.id)?.hire, g.ready),
+      };
+    }
+    // 4 开第二个站点
+    if (owned.length < 2 && nextNew) {
+      const g = coinsGoal(nextNew.cost);
+      return {
+        index: 3, id: 'second',
+        title: t('goal.second.title', { station: t(`station.${nextNew.id}.name`), cost: fmt(nextNew.cost) }),
+        reward: g.ready ? t('goal.ready') : t('goal.second.reward'),
+        ...g, tutorialKey: 'tutorial.buy',
+        target: shopTarget(this.stationEls.get(nextNew.id)?.buy, g.ready),
+      };
+    }
+    // 5 扩到 4 种站点
+    if (owned.length < 4 && nextNew) {
+      const ready = v.coins >= nextNew.cost;
+      return {
+        index: 4, id: 'expand', title: t('goal.expand.title', { n: 4 }),
+        reward: ready ? t('goal.ready') : t('goal.expand.reward'),
+        frac: owned.length / 4,
+        progress: t('goal.progressCount', { cur: owned.length, target: 4 }),
+        ready, tutorialKey: ready ? 'tutorial.buy' : undefined,
+        target: shopTarget(this.stationEls.get(nextNew.id)?.buy, ready),
+      };
+    }
+    // 6 声望：星星数比进入本级时增加才算完成（老玩家重开一轮同样成立）
+    if (this.prestigeStarsBase === null) this.prestigeStarsBase = v.stars;
+    if (v.stars <= this.prestigeStarsBase) {
+      const ready = v.prestigeGain >= 1;
+      return {
+        index: 5, id: 'prestige', title: t('goal.prestige.title'),
+        reward: ready
+          ? t('goal.prestige.reward', { n: fmt(v.prestigeGain) })
+          : t('goal.prestige.rewardLocked'),
+        // 首轮 totalEarned==本轮累计，sqrt(total/1e6) 与 sim 的 pendingStars 公式一致
+        frac: ready ? 1 : v.stars === 0 ? Math.min(1, Math.sqrt(v.totalEarned / 1e6)) : 0,
+        progress: `+${fmt(v.prestigeGain)} ★`, ready,
+        tutorialKey: ready ? 'tutorial.prestige' : undefined,
+        target: document.querySelector<HTMLElement>('.tab[data-tab="prestige"]'),
+      };
+    }
+    return {
+      index: 6, id: 'done', title: t('goal.done.title'), reward: t('goal.done.reward'),
+      frac: 1, progress: `★ ${fmt(v.stars)}`, ready: false, target: null,
+    };
+  }
+
+  private renderGoal(v: GameView): void {
+    const bar = document.getElementById('goal-bar');
+    if (!bar) return;
+    const g = this.computeGoal(v);
+    const total = 6;
+    $('goal-label').textContent = this.t('goal.label', { n: Math.min(g.index + 1, total), total });
+    $('goal-title').textContent = g.title;
+    $('goal-progress').textContent = g.progress;
+    $('goal-reward').textContent = g.reward;
+    ($('goal-fill') as HTMLElement).style.width = `${Math.round(g.frac * 100)}%`;
+    bar.classList.toggle('ready', g.ready);
+
+    const advanced = this.goalIndex >= 0 && g.index > this.goalIndex;
+    const stageChanged = g.index !== this.goalIndex;
+    if (advanced) this.celebrateGoal(this.goalTitle);
+    if (stageChanged && this.goalIndex >= 0) {
+      const doneId = GOAL_IDS[this.goalIndex];
+      if (doneId) { this.tutorialDone.add(doneId); saveTutorialDone(this.tutorialDone); }
+    }
+    if (stageChanged || (g.ready && !this.goalReady))
+      g.target?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    this.goalIndex = g.index;
+    this.goalTitle = g.title;
+    this.goalReady = g.ready;
+
+    // 高亮目标按钮（点按区本身不描边，靠气泡箭头+tap-hint）
+    const glow = g.target && g.target.id !== 'tap-zone' ? g.target : null;
+    if (this.glowEl && this.glowEl !== glow) this.glowEl.classList.remove('goal-glow');
+    glow?.classList.add('goal-glow');
+    this.glowEl = glow;
+
+    this.renderTutorialBubble(v, g);
+  }
+
+  private celebrateGoal(doneTitle: string): void {
+    const bar = $('goal-bar');
+    bar.classList.remove('pop'); void bar.offsetWidth; bar.classList.add('pop');
+    this.toast(this.t('goal.complete', { title: doneTitle }));
+    const rect = bar.getBoundingClientRect();
+    for (let i = 0; i < 14; i++) {
+      const el = document.createElement('div');
+      el.className = 'goal-confetti';
+      el.textContent = ['🎉', '⭐', '🪙', '🐾'][i % 4];
+      el.style.left = `${rect.left + rect.width * (0.15 + 0.7 * Math.random())}px`;
+      el.style.top = `${rect.bottom - 4}px`;
+      el.style.setProperty('--dx', `${Math.round(Math.random() * 90 - 45)}px`);
+      document.body.append(el);
+      setTimeout(() => el.remove(), 1250);
+    }
+    try { this.cb.onGoalComplete?.(GOAL_IDS[this.goalIndex] ?? ''); } catch { /* 钩子失败不影响玩法 */ }
+  }
+
+  private renderTutorialBubble(v: GameView, g: GoalState): void {
+    const bubble = document.getElementById('tutorial-bubble');
+    if (!bubble) return;
+    const modalOpen = document.querySelector('.overlay.on') !== null;
+    // 已完成阶段不再弹；声望过的老玩家不再弹教学（目标条仍常驻指路）
+    const show = Boolean(g.tutorialKey && g.target && !modalOpen
+      && !this.tutorialDone.has(g.id) && v.stars === 0);
+    if (!show || !g.target || !g.tutorialKey) { bubble.classList.remove('on'); return; }
+    bubble.textContent = `👇 ${this.t(g.tutorialKey)}`;
+    bubble.classList.add('on');
+    const r = g.target.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) { bubble.classList.remove('on'); return; }
+    // 点按区很大：锚点取柜台中部；按钮锚点取其顶边中心
+    const anchorX = r.left + r.width / 2;
+    const anchorY = g.target.id === 'tap-zone' ? r.top + r.height * 0.58 : r.top;
+    const bw = bubble.offsetWidth, bh = bubble.offsetHeight;
+    const x = Math.max(bw / 2 + 6, Math.min(window.innerWidth - bw / 2 - 6, anchorX));
+    const below = anchorY - bh - 14 < 8;
+    bubble.classList.toggle('below', below);
+    bubble.style.left = `${x - bw / 2}px`;
+    bubble.style.top = below ? `${anchorY + r.height + 12}px` : `${anchorY - bh - 12}px`;
+    // 箭头对准目标中心（气泡被视口钳制时箭头仍指对按钮）
+    bubble.style.setProperty('--arrow-x', `${Math.max(16, Math.min(bw - 16, anchorX - (x - bw / 2)))}px`);
   }
 
   // ---------- 反馈 ----------

@@ -3,6 +3,12 @@
 import { t } from './i18nFallback';
 
 export type BoostKind = 'double' | 'instant';
+
+/** 首局门槛：雇到第一个店员（manager）前不露广告/激励/分享按钮，
+ *  陌生人第一眼先看到游戏；老存档已有店员则直接显示。显隐由 hud.render 执行。 */
+export function adsUnlocked(stations: ReadonlyArray<{ manager: boolean }>): boolean {
+  return stations.some((s) => s.manager);
+}
 export const GAME_URL = 'https://keithwy1030.github.io/cozy-cat-cafe/';
 
 interface CrazyGamesGlobal { SDK?: { ad?: { requestAd?: (type: string, cb: { adFinished?: () => void; adError?: (e: unknown) => void }) => void } } }
