@@ -7,7 +7,7 @@ import {
   ASSET_PATHS, CAT_FALLBACK_COLORS, GUEST_BUBBLES, GUEST_HATS, GUEST_OUTFITS,
   STATION_IDS, STATION_VISUAL, type StationId,
 } from '../assets';
-import { TAP_RULES, getTensionBoard, setTapVerdict } from '../sim/economy';
+import { TAP_RULES, getTensionBoard, setTapVerdict, setTensionPaused } from '../sim/economy';
 import { t } from '../ui/i18n';
 import { fx, type FxEvent } from './bridge';
 
@@ -78,8 +78,13 @@ export class CafeScene extends Phaser.Scene {
   private chain = 0;
   private chainShown = false;
   private miniRushUntil = 0;
-  // 张力演出：大客户 VIP + 派对（状态来自 economy 演出板轮询）
-  private partyPill!: Phaser.GameObjects.Text;
+  // 张力演出：大客户 VIP + 派对（状态来自 economy 演出板轮询，唯一状态源）
+  // 派对药丸只留 DOM #event-timer 一个：画布药丸已删，DOM 由本场景按
+  // 演出板渲染（派对中显示「派对中 ×3 · 剩Ns」，不再与倒计时打架）。
+  private partyPillEl: HTMLElement | null = null;
+  private pillObserver: MutationObserver | null = null;
+  private flyObserver: MutationObserver | null = null;
+  private lastMissAt = 0;
   private partyOn = false;
   private confettiEmitter!: Phaser.GameObjects.Particles.ParticleEmitter;
   private coinRainEmitter!: Phaser.GameObjects.Particles.ParticleEmitter;
@@ -152,11 +157,8 @@ export class CafeScene extends Phaser.Scene {
       .setOrigin(0.5).setDepth(63);
     this.tweens.add({ targets: this.hint, y: this.hint.y + 16, duration: 420, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
 
-    // 派对药丸（DOM 药丸下方）：写清派对是什么——收益×3，不只是倒计时
-    this.partyPill = this.add.text(W - 14, 56, '', {
-      fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '21px', color: '#ffe9a8',
-      backgroundColor: 'rgba(74,50,32,.78)', padding: { x: 14, y: 6 },
-    }).setOrigin(1, 0).setDepth(63);
+    // 派对药丸单源：接管 DOM #event-timer 渲染（见 installPartyPill）
+    this.installPartyPill();
     // 彩带雨 + 金币雨（派对/大单完成时开，截图密度拉满）
     const confettiColors = [0xf2a7bb, 0xffd75d, 0x8fd0a8, 0x8ab6e6, 0xd8a7e6, 0xff9d6b];
     this.confettiEmitter = this.add.particles(0, 0, 'confetti', {
@@ -209,6 +211,9 @@ export class CafeScene extends Phaser.Scene {
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       this.offFx?.();
       document.removeEventListener('pointerdown', this.onPointerDown, true);
+      this.pillObserver?.disconnect();
+      this.flyObserver?.disconnect();
+      setTensionPaused(false); // 场景退场不许把停表开关留在 true
     });
     fx.emit({ type: 'sync', owned: [], managers: [] });
   }
@@ -238,6 +243,7 @@ export class CafeScene extends Phaser.Scene {
       const d = Math.hypot(g.c.x - x, (g.c.y - 84) - y);
       if (d < (g.golden ? 124 : 108) && d < bestD) { best = g; bestD = d; }
     }
+    if (!best) this.lastMissAt = Date.now(); // miss 无收益：拦截随后的飞币假反馈
     setTapVerdict({ hit: best !== null, golden: best?.golden ?? false, at: Date.now() });
     this.pendingTap = { guest: best, x, y, at: Date.now() };
   }
@@ -356,17 +362,19 @@ export class CafeScene extends Phaser.Scene {
   }
 
   private missFeedback(x: number, y: number): void {
-    // 点柜台/猫/空处：有反馈（猫爪、店长挤压），但收益低、断链——引导点顾客
+    // 点柜台/猫/空处：零收益、无金币反馈，只给猫爪 + 箭头指回顾客——
+    // 明确告诉玩家钱从点顾客来，不再用 +1 假反馈误导。
     this.sparkEmitter.explode(3, x, y);
     this.floater(x, y - 26, '🐾', 26, '#e8dcc8');
     this.ownerWave();
     const front = this.queue[0];
     if (front) {
       this.tweens.add({ targets: front.c, scale: 1.1, duration: 130, yoyo: true, ease: 'Back.easeOut' });
-      if (this.served > 0) { // 提醒箭头短暂回来指队首
-        this.hint.setPosition(front.c.x, front.c.y - 245).setAlpha(1);
-        this.time.delayedCall(1400, () => { if (this.served > 0) this.hint.setAlpha(0); });
-      }
+      this.floater(front.c.x, front.c.y - 292,
+        this.zh() ? '👇 点顾客赚钱' : '👇 Tap a guest', 27, '#ffe9a8');
+      // 箭头指队首（含首局）：短暂回来，服务过后自动收起
+      this.hint.setPosition(front.c.x, front.c.y - 245).setAlpha(1);
+      this.time.delayedCall(1600, () => { if (this.served > 0) this.hint.setAlpha(0); });
     }
   }
 
@@ -644,20 +652,69 @@ export class CafeScene extends Phaser.Scene {
     return `${Math.round(n)}`;
   }
 
-  private pollTension(): void {
+  /** 派对药丸单源渲染：唯一药丸 = DOM #event-timer，文案只认演出板。
+   *  主循环每 100ms 会按旧口径覆写该元素，MutationObserver 在绘制前
+   *  把它改回演出板口径（微任务先于 paint，无闪烁打架）。同时钳制
+   *  右缘：right 8px + max-width + 省略号，手机上不再被裁。 */
+  private installPartyPill(): void {
+    const el = document.getElementById('event-timer');
+    if (!el) return;
+    this.partyPillEl = el;
+    Object.assign(el.style, {
+      right: '8px', top: '8px', maxWidth: 'calc(100% - 16px)',
+      boxSizing: 'border-box', whiteSpace: 'nowrap', overflow: 'hidden',
+      textOverflow: 'ellipsis', fontSize: 'clamp(11px, 3.4vw, 13px)',
+    });
+    this.pillObserver = new MutationObserver(() => this.renderPartyPill());
+    this.pillObserver.observe(el, {
+      childList: true, characterData: true, subtree: true,
+      attributes: true, attributeFilter: ['style'],
+    });
+    // miss 零收益：主流程仍会飞一枚金币，拦下它（+0 飘字 HUD 已自拦）
+    this.flyObserver = new MutationObserver((muts) => {
+      if (Date.now() - this.lastMissAt > 400) return;
+      for (const m of muts) {
+        m.addedNodes.forEach((n) => {
+          if (n instanceof HTMLElement && n.classList.contains('fly-coin')) n.remove();
+        });
+      }
+    });
+    this.flyObserver.observe(document.body, { childList: true });
+    this.renderPartyPill();
+  }
+
+  private renderPartyPill(): void {
+    const el = this.partyPillEl;
+    if (!el) return;
     const b = getTensionBoard();
-    // 药丸：派对中显示剩余，平时显示倒计时，两者都写清收益倍率
+    const zh = this.zh();
+    let text = '';
     if (b.partyLeftSec > 0) {
-      this.partyPill.setText(t('event.party.pillActive',
-        { mult: b.partyMult, n: Math.ceil(b.partyLeftSec) }))
-        .setBackgroundColor('#b5524a').setColor('#ffffff');
+      const n = Math.ceil(b.partyLeftSec);
+      text = zh ? `🎉 派对中 ×${b.partyMult} · 剩${n}s`
+        : `🎉 Party ×${b.partyMult} · ${n}s left`;
+      el.style.background = '#b5524a';
+      el.style.color = '#ffffff';
     } else if (b.partyInSec > 0) {
-      this.partyPill.setText(t('event.party.pill',
-        { mult: b.partyMult, n: Math.ceil(b.partyInSec) }))
-        .setBackgroundColor('rgba(74,50,32,.78)').setColor('#ffe9a8');
-    } else {
-      this.partyPill.setText('');
+      const n = Math.ceil(b.partyInSec);
+      const mm = `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
+      text = zh ? `🐱 派对 ×${b.partyMult} · ${mm}后`
+        : `🐱 Party ×${b.partyMult} in ${mm}`;
+      el.style.background = 'rgba(74,50,32,.72)';
+      el.style.color = '#ffe9a8';
     }
+    if (b.paused && text) text += ' ⏸';
+    const display = text ? 'block' : 'none';
+    if (el.textContent !== text) el.textContent = text;
+    if (el.style.display !== display) el.style.display = display;
+  }
+
+  private pollTension(): void {
+    // 弹窗停表：故事/二选一/任何模态弹窗（.overlay.on）打开即暂停
+    // 大单与派对计时，关弹窗恢复（economy tick 顺延截止时刻）。
+    setTensionPaused(document.querySelector('.overlay.on') !== null);
+    const b = getTensionBoard();
+    this.renderPartyPill();
     // 派对开关（状态边沿触发，刷新页面正赶上派对也照常演出）
     if (b.partyLeftSec > 0 && !this.partyOn) this.startParty(b.partyMult, b.partyLeftSec, b);
     else if (b.partyLeftSec <= 0 && this.partyOn) this.endParty();
@@ -718,7 +775,9 @@ export class CafeScene extends Phaser.Scene {
     const done = Math.min(order.target, Math.floor(order.progress));
     v.label.setText(t('event.bigOrder.progress', { progress: done, target: order.target }));
     const left = Math.ceil(order.leftSec);
-    v.timer.setText(`⏰ ${left}s`).setColor(left <= 10 ? '#d92b2b' : '#b5524a');
+    const paused = getTensionBoard().paused;
+    v.timer.setText(paused ? `⏸ ${left}s` : `⏰ ${left}s`)
+      .setColor(left <= 10 && !paused ? '#d92b2b' : '#b5524a');
     v.bountyTxt.setText(t('event.bigOrder.bounty', { bounty: this.fmtCoins(order.bounty) }));
     const ratio = Math.min(1, order.progress / order.target);
     v.bar.clear();
@@ -753,11 +812,18 @@ export class CafeScene extends Phaser.Scene {
         onComplete: () => { v.c.destroy(); if (this.vip === v) this.vip = null; },
       });
     } else {
-      v.img.setTint(0xbfb3a4);
+      // 溜走动画：灰脸 + 掉头 + 一溜烟尘窜出左门，不扣本金只丢赏金
+      v.img.setTint(0xbfb3a4).setFlipX(true);
       v.label.setText('💨'); v.timer.setText(''); v.bountyTxt.setText('');
       this.floater(W / 2, 300, t('event.bigOrder.failed'), 27, '#d8c8b0');
+      for (let i = 0; i < 4; i++) {
+        this.time.delayedCall(280 + i * 190, () => {
+          if (v.c.active) this.floater(v.c.x + 56, v.c.y - 60, '💨', 34, '#d8c8b0');
+        });
+      }
+      this.tweens.add({ targets: v.c, scaleX: 0.92, scaleY: 1.06, duration: 180, yoyo: true });
       this.tweens.add({
-        targets: v.c, x: -120, duration: 1300, delay: 250, ease: 'Sine.easeIn',
+        targets: v.c, x: -140, duration: 1050, delay: 280, ease: 'Quad.easeIn',
         onComplete: () => { v.c.destroy(); if (this.vip === v) this.vip = null; },
       });
     }

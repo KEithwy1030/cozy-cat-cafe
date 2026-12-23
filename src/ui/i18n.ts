@@ -321,6 +321,7 @@ const DICT: Record<string, Entry> = {
   'ach.locked': ['???', '???'],
   'settings.on': ['On', '开'], 'settings.off': ['Off', '关'],
   'story.continue': ['Continue', '继续'],
+  'story.skip': ['Skip story', '跳过故事'],
   'story.chapter1.title': ['A Rainy Beginning', '雨天的开始'],
   'story.chapter2.title': ['The First Regulars', '第一批常客'],
   'story.chapter3.title': ['Growing Pains', '成长的烦恼'],

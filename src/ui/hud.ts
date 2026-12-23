@@ -53,6 +53,10 @@ interface GoalState {
   frac: number; progress: string; ready: boolean;
   tutorialKey?: string; tutorialVars?: Record<string, string | number>;
   target: HTMLElement | null;
+  /** 推进当前目标的购买键（攒钱中也标 🎯 虚线框，发光只在 ready 时）。 */
+  purchaseTarget?: HTMLElement | null;
+  /** 同样推进目标的备选购买键（如 grow 的雇猫路线），攒钱中不降级。 */
+  advanceTargets?: HTMLElement[];
 }
 const GOAL_IDS = ['tap', 'buyFirst', 'grow', 'staff', 'expand', 'prestige', 'done'];
 const TUTORIAL_DONE_KEY = 'cozy-cat-cafe:tutorial-done';
@@ -80,6 +84,13 @@ export class Hud {
   private glowEl: HTMLElement | null = null;
   private prestigeStarsBase: number | null = null;
   private tutorialDone = new Set<string>(loadTutorialDone());
+  // 故事弹窗延迟：记玩家最后一次操作，停手/目标推进后才弹，不打断连点
+  private lastInputAt = 0;
+  private storyChain: Promise<unknown> = Promise.resolve();
+  private modalIsStory = false;
+  // 教学气泡淡出计时（同一阶段停留过久自动变淡，不常驻抢画面）
+  private bubbleKey = '';
+  private bubbleSince = 0;
 
   constructor(private t: TFn, private cb: HudCallbacks) {
     this.buildGoalBar();
@@ -88,6 +99,16 @@ export class Hud {
     $('boost-instant').addEventListener('click', () => cb.onBoost('instant'));
     $('modal-primary').addEventListener('click', () => this.closeModal(true));
     $('modal-secondary').addEventListener('click', () => this.closeModal(false));
+    const markInput = () => { this.lastInputAt = performance.now(); };
+    window.addEventListener('pointerdown', markInput, true);
+    window.addEventListener('keydown', markInput, true);
+    // 故事弹窗可跳过：点遮罩空白 / Esc 直接关（确认类弹窗不走这条，防误关）
+    $('modal-overlay').addEventListener('click', (e) => {
+      if (this.modalIsStory && e.target === $('modal-overlay')) this.closeModal(false);
+    });
+    window.addEventListener('keydown', (e) => {
+      if (this.modalIsStory && e.key === 'Escape') this.closeModal(false);
+    });
     $('boost-bar').style.display = 'none'; // 首帧 render 前先藏，防广告按钮闪现首屏
     this.refreshStaticText();
   }
@@ -220,7 +241,14 @@ export class Hud {
     const t = this.t;
     const page = $('page-upgrades');
     page.innerHTML = '';
+    // 发光硬门：目标未达成（攒站/雇猫阶段）升级键一律降级，绝不先亮诱导花掉攒站钱。
+    // 现算目标阶段，不吃 renderGoal 的旧值（renderPages 每秒才跑一次）。
+    const saving = this.computeGoal(v).index <= 4;
     for (const u of v.upgrades) {
+      // 改道项硬门：没做过前期二选一前不显示（没见过金爪/快手就冒出改道只会让人懵）；
+      // 已选路线后也只显示改去另一条的那一项。
+      if (u.id === 'switchGoldenClaw' && v.earlyPath !== 'quickPaws') continue;
+      if (u.id === 'switchQuickPaws' && v.earlyPath !== 'goldenClaw') continue;
       const card = document.createElement('div');
       card.className = 'card';
       const nm = t(u.nameKey); const ds = t(u.descKey);
@@ -229,7 +257,7 @@ export class Hud {
       btn.className = 'big-btn';
       btn.textContent = u.owned ? `✓ ${t('upgrade.owned')}` : `🪙 ${fmt(u.cost)}`;
       btn.disabled = u.owned || v.coins < u.cost;
-      if (!btn.disabled && this.goalIndex >= 1 && this.goalIndex <= 4) btn.classList.add('muted');
+      if (saving && !u.owned) { btn.classList.add('muted'); card.classList.add('muted'); }
       btn.addEventListener('click', () => this.cb.onUpgrade(u.id));
       card.append(btn);
       page.append(card);
@@ -329,14 +357,26 @@ export class Hud {
       #goal-reward{font-size:12.5px;font-weight:800;color:var(--ink-dim);flex:1;min-width:0;
         text-align:right;line-height:1.3;overflow-wrap:break-word}
       #star-label{font-size:11px;font-weight:900;opacity:.85}
-      .buy-btn.muted,.hire-btn.muted{background:#e6d9bd;color:#a68f66;
-        box-shadow:0 3px 0 #cbb98d}
-      .big-btn.muted{background:#e6d9bd;color:#a68f66;box-shadow:0 4px 0 #cbb98d}
+      /* 非目标购买键视觉降级：半透明+去饱和，和目标键拉开差距，不诱导花攒站钱 */
+      .buy-btn.muted,.hire-btn.muted{background:#e9dfc9;color:#b09a72;opacity:.5;
+        filter:saturate(.2);box-shadow:0 2px 0 #d3c29c}
+      .big-btn.muted{background:#e9dfc9;color:#b09a72;opacity:.55;filter:saturate(.2);
+        box-shadow:0 3px 0 #d3c29c}
+      .card.muted{opacity:.72}
+      /* 攒钱目标键：虚线金框+🎯 标明钱要攒去哪（买不起也看得见），ready 才实线发光 */
+      .goal-target{outline:3px dashed var(--gold)!important;outline-offset:2px;
+        opacity:1!important;filter:none!important}
+      .goal-target::before{content:'🎯 '}
       #tutorial-bubble{position:fixed;z-index:70;display:none;max-width:min(252px,74vw);
         background:var(--ink);color:var(--cream);font-weight:800;font-size:13.5px;line-height:1.35;
         border-radius:14px;padding:8px 12px;pointer-events:none;
-        box-shadow:0 8px 22px rgba(74,50,32,.4)}
+        box-shadow:0 8px 22px rgba(74,50,32,.4);transition:opacity .6s}
       #tutorial-bubble.on{display:block;animation:bubbleBob 1.15s ease-in-out infinite}
+      /* 首目标完成后：缩小、停跳、移边、久留淡出，不常驻遮画面中央顾客 */
+      #tutorial-bubble.compact{font-size:12px;padding:6px 10px;border-radius:11px;
+        max-width:min(212px,64vw);opacity:.94;animation:none}
+      #tutorial-bubble.compact.faded{opacity:.58}
+      #tutorial-bubble.edge::after{display:none}
       #tutorial-bubble::after{content:'';position:absolute;left:var(--arrow-x,50%);bottom:-7px;
         transform:translateX(-50%);border:8px solid transparent;border-bottom:none;
         border-top-color:var(--ink)}
@@ -402,6 +442,7 @@ export class Hud {
         ...g, tutorialKey: g.ready ? 'tutorial.buy' : 'tutorial.earn',
         tutorialVars: { cur: fmt(Math.min(v.coins, first.cost)), target: fmt(first.cost) },
         target: shopTarget(this.stationEls.get(first.id)?.buy, g.ready),
+        purchaseTarget: this.stationEls.get(first.id)?.buy ?? null,
       };
     }
     // 3 扩店或雇猫，任一过关：推荐最便宜的一条（意式 100 < 雇猫 300 时先推意式）
@@ -425,6 +466,11 @@ export class Hud {
         target: shopTarget(
           glowBuy ? this.stationEls.get(nextNew.id)?.buy : this.stationEls.get(hireCand.id)?.hire,
           g.ready),
+        purchaseTarget: (glowBuy
+          ? this.stationEls.get(nextNew.id)?.buy : this.stationEls.get(hireCand.id)?.hire) ?? null,
+        // 两条路都推进目标：备选键攒钱中不降级（但只有最便宜那条 ready 时发光）
+        advanceTargets: [this.stationEls.get(nextNew.id)?.buy,
+          this.stationEls.get(hireCand.id)?.hire].filter((el): el is HTMLButtonElement => Boolean(el)),
       };
     }
     // 4 雇第一只猫（翻盘点）；扩到 4 种或堆到 20 级同样过关，进度取三者最高
@@ -439,6 +485,7 @@ export class Hud {
         tutorialKey: g.ready ? 'tutorial.hire' : 'tutorial.earn',
         tutorialVars: { cur: fmt(Math.min(v.coins, hireCand.managerCost)), target: fmt(hireCand.managerCost) },
         target: shopTarget(this.stationEls.get(hireCand.id)?.hire, g.ready),
+        purchaseTarget: this.stationEls.get(hireCand.id)?.hire ?? null,
       };
     }
     // 5 扩到 4 种站点；雇到第二只猫同样过关
@@ -452,6 +499,7 @@ export class Hud {
         ready, tutorialKey: ready ? 'tutorial.buy' : 'tutorial.earn',
         tutorialVars: { cur: fmt(Math.min(v.coins, nextNew.cost)), target: fmt(nextNew.cost) },
         target: shopTarget(this.stationEls.get(nextNew.id)?.buy, ready),
+        purchaseTarget: this.stationEls.get(nextNew.id)?.buy ?? null,
       };
     }
     // 6 声望：星星数比进入本级时增加才算完成（老玩家重开一轮同样成立）
@@ -503,16 +551,26 @@ export class Hud {
     this.goalTitle = g.title;
     this.goalReady = g.ready;
 
-    // 高亮目标按钮：只有买得起且推进当前目标（ready）才发光；
-    // 攒钱阶段一律不发光，非目标的可买键变灰，不抢注意力。
+    // 发光硬门：当前目标未达成前，只有推进目标的购买键可发光（且须 ready 买得起）；
+    // 站点升级/雇猫等非目标键一律不发光并视觉降级，攒站钱不被先亮的键诱导花掉。
+    // 攒钱中的目标键只给 🎯 虚线框标明去向，不发光。声望阶段靠赚钱推进，不降级。
     const glow = g.ready && g.target && g.target.id !== 'tap-zone' ? g.target : null;
     if (this.glowEl && this.glowEl !== glow) this.glowEl.classList.remove('goal-glow');
     glow?.classList.add('goal-glow');
     this.glowEl = glow;
+    const advance = new Set<HTMLElement>(g.advanceTargets ?? []);
+    if (g.purchaseTarget) advance.add(g.purchaseTarget);
     for (const els of this.stationEls.values())
-      for (const btn of [els.buy, els.hire])
+      for (const btn of [els.buy, els.hire]) {
+        btn.classList.toggle('goal-target', btn === g.purchaseTarget && g.index <= 4);
         btn.classList.toggle('muted',
-          g.index >= 1 && g.index <= 4 && !btn.disabled && btn !== glow);
+          g.index <= 4 && !btn.classList.contains('done') && btn !== glow
+          && !(advance.has(btn) && !g.ready));
+      }
+    // 底部提示与教学气泡只留一处：首目标（点顾客）完成后底部提示永久退场，
+    // 指路由目标条+小气泡承担，不再上下重复同一句话。
+    const tapHint = document.getElementById('tap-hint');
+    if (tapHint) tapHint.style.display = g.index >= 1 ? 'none' : '';
 
     this.renderTutorialBubble(v, g);
   }
@@ -542,11 +600,31 @@ export class Hud {
     // 已完成阶段不再弹；声望过的老玩家不再弹教学（目标条仍常驻指路）
     const show = Boolean(g.tutorialKey && g.target && !modalOpen
       && !this.tutorialDone.has(g.id) && v.stars === 0);
+    // 与底部提示不重复：气泡在场时底部提示退场，只留一处（首屏也一样）
+    const tapHint = document.getElementById('tap-hint');
+    if (tapHint) tapHint.style.display = show || g.index >= 1 ? 'none' : '';
     if (!show || !g.target || !g.tutorialKey) { bubble.classList.remove('on'); return; }
-    bubble.textContent = `👇 ${this.t(g.tutorialKey, g.tutorialVars)}`;
+    // 首目标（点顾客）完成后自动缩小+移边+淡出：攒钱气泡贴舞台左下角，
+    // 不再常驻画面中央遮顾客；同一阶段停留 8 秒后进一步变淡，ready 时恢复醒目。
+    const compact = g.index >= 1;
+    const edge = compact && g.target.id === 'tap-zone';
+    const key = `${g.id}:${g.tutorialKey}:${g.ready}`;
+    if (key !== this.bubbleKey) { this.bubbleKey = key; this.bubbleSince = performance.now(); }
+    bubble.classList.toggle('compact', compact);
+    bubble.classList.toggle('edge', edge);
+    bubble.classList.toggle('faded',
+      compact && !g.ready && performance.now() - this.bubbleSince > 8000);
+    bubble.textContent = `${edge ? '🎯' : '👇'} ${this.t(g.tutorialKey, g.tutorialVars)}`;
     bubble.classList.add('on');
     const r = g.target.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) { bubble.classList.remove('on'); return; }
+    if (edge) {
+      const stage = $('stage').getBoundingClientRect();
+      bubble.classList.remove('below');
+      bubble.style.left = `${stage.left + 8}px`;
+      bubble.style.top = `${stage.bottom - bubble.offsetHeight - 8}px`;
+      return;
+    }
     // 点按区很大：锚点取柜台中部；按钮锚点取其顶边中心
     const anchorX = r.left + r.width / 2;
     const anchorY = g.target.id === 'tap-zone' ? r.top + r.height * 0.58 : r.top;
@@ -626,6 +704,39 @@ export class Hud {
   hideBanner(): void { $('banner').classList.remove('on'); }
 
   modal(opts: { icon: string; title: string; body: string; primary: string; secondary?: string }): Promise<boolean> {
+    // 故事弹窗（📖）不打断连点：买首站后先排队，等玩家下一次停手
+    // （2.5 秒无操作）或目标推进后短暂停顿（1.2 秒）再弹；二选一优先，
+    // 故事不叠在选择卡上。多章排队逐个弹，不互相覆盖。
+    if (opts.icon === '📖') {
+      const run = this.storyChain.then(() => this.openStoryModal(opts));
+      this.storyChain = run.catch(() => undefined);
+      return run;
+    }
+    return this.openModal(opts, false);
+  }
+  private async openStoryModal(
+    opts: { icon: string; title: string; body: string; primary: string; secondary?: string },
+  ): Promise<boolean> {
+    const queuedAt = performance.now();
+    const startGoal = this.goalIndex;
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 250));
+      const now = performance.now();
+      const idleMs = now - Math.max(this.lastInputAt, queuedAt);
+      const goalAdvanced = this.goalIndex > startGoal;
+      const overlayBusy = document.querySelector('.overlay.on') !== null;
+      if (!overlayBusy && now - queuedAt >= 900
+        && (idleMs >= 2500 || (goalAdvanced && idleMs >= 1200))) break;
+    }
+    const skip = this.t('story.skip');
+    return this.openModal(
+      { ...opts, secondary: opts.secondary ?? (skip === 'story.skip' ? 'Skip' : skip) }, true);
+  }
+  private openModal(
+    opts: { icon: string; title: string; body: string; primary: string; secondary?: string },
+    isStory: boolean,
+  ): Promise<boolean> {
+    this.modalIsStory = isStory;
     $('modal-ico').textContent = opts.icon;
     $('modal-title').textContent = opts.title;
     $('modal-body').textContent = opts.body;
@@ -638,7 +749,8 @@ export class Hud {
   }
   /** 专精二选一 / 天赋三选一：点卡即选，无取消（选完才能继续）。 */
   async showChoices(opts: { icon: string; title: string; body: string; options: ChoiceOption[] }): Promise<string> {
-    // 让路：买站后故事弹窗 600ms 后才开，先等它开完/关掉再弹二选一，不叠弹窗
+    // 二选一优先：故事弹窗已改停手后才弹（见 openStoryModal），不会抢在选择卡前面；
+    // 这里只等已打开的弹窗关掉，不叠弹窗
     await new Promise((r) => setTimeout(r, 750));
     while (document.querySelector('#modal-overlay.on'))
       await new Promise((r) => setTimeout(r, 400));
@@ -668,6 +780,7 @@ export class Hud {
   }
   private closeModal(primary: boolean): void {
     $('modal-overlay').classList.remove('on');
+    this.modalIsStory = false;
     this.modalResolve?.(primary);
     this.modalResolve = null;
   }

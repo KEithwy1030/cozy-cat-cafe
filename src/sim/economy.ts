@@ -23,11 +23,12 @@ import type {
   UpgradeDef,
 } from './types.ts';
 // ---------- 点按目标规则（场景判定 + 经济结算共用） ----------
-// 点中排队顾客 = 全额；点柜台/猫/空处 = missFactor 折且断 combo，引导点对目标。
+// 点中排队顾客 = 全额；点柜台/猫/空处 = 零收益（不再给 +1 假反馈）且断 combo，
+// 场景用箭头指回顾客引导点对目标，口径一致不误导。
 // 金色顾客：第 10 位首现，之后每 25 位一位，x10。Combo 连点攒链 +0.8%/链（封顶
 // +32%），停手 tick 衰减；链跨 25 触发 8 秒 mini Rush（x3），首店员前有小高潮。
 export const TAP_RULES = {
-  missFactor: 0.4,
+  missFactor: 0,
   goldenFactor: 10,
   goldenFirstAt: 10,
   goldenEvery: 25,
@@ -287,19 +288,28 @@ export function earlyPathSwitchCost(state: GameState): number {
 }
 
 // ---------- 张力事件：限时大单 + 猫咪派对 ----------
-// 大单：大客户限时订单，30 秒内服务够数拿赏金（约 20 秒平静收入），
-// 失败只损失赏金、不扣本金。首单在买下首站后 14 秒出现，首局就有紧张
-// 时刻；之后每 55–75 秒一位（从上一单结束起算）。点顾客/手动服务站点
-// 各 +1（金色顾客 +2），店员自动服务缓慢涨进度（封顶 0.5/s，挂机完不成
-// 早期大单，后期也得搭手）。派对：倒计时结束必开 15 秒收益 x3，另有
-// 25% 概率附赠一个旧随机事件（贵宾猫/黄金爪/幸运午睡），事件升级与
-// 天赋不失效。状态存 extra 字段（schema 仍 v1，同 serveCount 先例）。
+// 大单：大客户限时订单，30 秒内服务够数拿赏金。赏金锚定下一站价格：
+// 有未开站点时 = 下一站价的 50%–60%（平静收入 20 秒量级在区间内取该值，
+// 低于下限抬到 50%、高于上限压到 60%），完成即「差一口气就开新站」；
+// 站点全开后无下一站，回落到 20 秒平静收入（后期口径不变）。
+// 失败只损失赏金、不扣本金（场景演溜走动画）。首单在买下首站后 14 秒
+// 出现，首局就有紧张时刻；之后每 55–75 秒一位（从上一单结束起算）。
+// 点顾客/手动服务站点各 +1（金色顾客 +2），店员自动服务缓慢涨进度
+// （封顶 0.5/s，挂机完不成早期大单，后期也得搭手）。派对：倒计时结束
+// 必开 15 秒收益 x3，另有 25% 概率附赠一个旧随机事件（贵宾猫/黄金爪/
+// 幸运午睡），事件升级与天赋不失效。状态存 extra 字段（schema 仍 v1，
+// 同 serveCount 先例）。
+// 弹窗停表：故事/二选一/任何模态弹窗打开时，场景经 setTensionPaused
+// 告知 sim，tick 把大单/派对相关截止时刻整体顺延 dt——读弹窗不吃
+// 限时（自动收入照常，挂机收益不罚）。平衡 bot 无场景、永不暂停。
 export const TENSION = {
   bigOrderFirstDelaySec: 14,
   bigOrderIntervalMinSec: 55,
   bigOrderIntervalMaxSec: 75,
   bigOrderDurationSec: 30,
   bigOrderBountySec: 20,
+  bigOrderBountyNextFrac: 0.5,
+  bigOrderBountyNextCapFrac: 0.6,
   bigOrderBaseTarget: 20,
   bigOrderTargetPerManager: 3,
   bigOrderTargetCap: 40,
@@ -330,8 +340,14 @@ export function partyActive(state: GameState): boolean {
   return partyLeftSec(state) > 0;
 }
 
+/** 弹窗停表开关（场景轮询 .overlay.on 后写入，同 setTapVerdict 先例）。
+ *  true 时 tick 顺延大单/派对截止时刻，关弹窗自动恢复。 */
+let tensionPaused = false;
+export function setTensionPaused(paused: boolean): void { tensionPaused = paused; }
+export function isTensionPaused(): boolean { return tensionPaused; }
+
 /** Calm income rate (auto + ~1.2 taps/s, no Rush/Party): the bounty ruler.
- *  Bounty = 20s of this, so a big order is a burst, never a money printer. */
+ *  Bounty anchors on the next station's price (see bigOrderBounty). */
 export function calmIncomeRate(state: GameState): number {
   // Tap component is capped against auto income: an uncapped click ruler
   // let the tap build farm bounties worth minutes of auto income
@@ -346,11 +362,12 @@ export function calmIncomeRate(state: GameState): number {
 export interface TensionBoard {
   partyInSec: number; partyLeftSec: number; partyMult: number;
   order: (BigOrder & { leftSec: number }) | null;
+  paused: boolean;
   lastKind: 'party' | 'bigOrderSpawn' | 'bigOrderDone' | 'bigOrderFailed' | '';
   lastSeq: number; lastBounty: number; lastBonus: string; lastBonusCoins: number;
 }
 const board: TensionBoard = {
-  partyInSec: 0, partyLeftSec: 0, partyMult: 3, order: null,
+  partyInSec: 0, partyLeftSec: 0, partyMult: 3, order: null, paused: false,
   lastKind: '', lastSeq: 0, lastBounty: 0, lastBonus: '', lastBonusCoins: 0,
 };
 let boardSeq = 0;
@@ -362,6 +379,7 @@ function publishBoard(state: GameState, kind?: TensionBoard['lastKind'],
   board.partyMult = hasUpgrade(state, 'rushHourPlus') ? 4 : BALANCE.rushMultiplier;
   board.order = order
     ? { ...order, leftSec: Math.max(0, order.endsAtSec - state.timeSec) } : null;
+  board.paused = tensionPaused;
   if (kind) {
     board.lastKind = kind;
     board.lastSeq = ++boardSeq;
@@ -380,6 +398,23 @@ function scheduleNextBigOrder(state: GameState, rng: () => number): void {
     + TENSION.bigOrderIntervalMinSec + rng() * span;
 }
 
+/** 下一站价格：第一个未开站点的开站价；全开返回 null。 */
+export function nextStationPrice(state: GameState): number | null {
+  const next = STATIONS.find((s) => state.stations[s.id].owned === 0);
+  return next ? next.baseCost : null;
+}
+
+/** 大单赏金：有下一站时锚定其价格 50%–60%（完成差一口气开新站），
+ *  平静收入量级只在区间内微调；全开后回落 20 秒平静收入。 */
+export function bigOrderBounty(state: GameState): number {
+  const calm = calmIncomeRate(state) * TENSION.bigOrderBountySec;
+  const next = nextStationPrice(state);
+  if (next === null) return Math.max(1, Math.round(calm));
+  const lo = next * TENSION.bigOrderBountyNextFrac;
+  const hi = next * TENSION.bigOrderBountyNextCapFrac;
+  return Math.max(1, Math.round(Math.min(hi, Math.max(lo, calm))));
+}
+
 function spawnBigOrder(state: GameState): void {
   const x = tensionOf(state);
   x.bigOrderSeq = (x.bigOrderSeq ?? 0) + 1;
@@ -388,7 +423,7 @@ function spawnBigOrder(state: GameState): void {
     target: Math.min(TENSION.bigOrderTargetCap,
       TENSION.bigOrderBaseTarget + managerCount(state) * TENSION.bigOrderTargetPerManager),
     progress: 0,
-    bounty: Math.max(1, Math.round(calmIncomeRate(state) * TENSION.bigOrderBountySec)),
+    bounty: bigOrderBounty(state),
     endsAtSec: state.timeSec + TENSION.bigOrderDurationSec,
   };
   x.nextBigOrderAtSec = null;
@@ -934,23 +969,31 @@ export function cheapestNextPurchase(state: GameState): number {
  */
 export function click(state: GameState, stationId?: StationId, rng: () => number = Math.random): ClickResult {
   if (stationId === undefined) {
-    state.tapFrenzy = Math.min(60, state.tapFrenzy + 1);
     // Target matters: the scene verdict says whether this tap hit a queued
-    // guest (full pay, golden guest x10) or the counter/cat/empty floor
-    // (missFactor, chain breaks). No verdict (bots) = hit a normal guest,
-    // with golden guests on the same schedule the scene spawns them.
+    // guest (full pay, golden guest x10) or the counter/cat/empty floor.
+    // A miss pays exactly 0 (no fake +1), breaks the chain by 2, and does
+    // not consume a golden-guest slot or frenzy — the scene arrow points
+    // back at the queue. No verdict (bots) = hit a normal guest, with
+    // golden guests on the same schedule the scene spawns them.
     const verdict = takeTapVerdict();
     const hit = verdict ? verdict.hit : true;
+    if (!hit) {
+      state.tapCombo = Math.max(0, state.tapCombo - 2);
+      state.totalClicks += 1;
+      publishBoard(state);
+      return { gained: 0, kind: 'serve', blocked: false, crit: false, combo: false };
+    }
+    state.tapFrenzy = Math.min(60, state.tapFrenzy + 1);
     const serveNo = bumpServeCount(state);
-    const golden = hit && (verdict ? verdict.golden
+    const golden = verdict ? verdict.golden
       : serveNo === TAP_RULES.goldenFirstAt
         || (serveNo > TAP_RULES.goldenFirstAt
-          && (serveNo - TAP_RULES.goldenFirstAt) % TAP_RULES.goldenEvery === 0));
+          && (serveNo - TAP_RULES.goldenFirstAt) % TAP_RULES.goldenEvery === 0);
     // Combo chain (tapCombo): +1 per guest served, decays in tick, a miss
     // knocks 2 off. Pays +0.8%/chain capped +32%; crossing 25 fires an 8s
     // mini Rush so the first minutes have a climax before the first manager.
     const prevChain = state.tapCombo;
-    state.tapCombo = hit ? state.tapCombo + 1 : Math.max(0, state.tapCombo - 2);
+    state.tapCombo = state.tapCombo + 1;
     const crossed = Math.floor(prevChain / TAP_RULES.comboRushAt)
       < Math.floor(state.tapCombo / TAP_RULES.comboRushAt);
     let combo = crossed || golden;
@@ -960,13 +1003,11 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
     const comboMult = 1 + Math.min(state.tapCombo, TAP_RULES.comboCapChain) * TAP_RULES.comboPerChain;
     const critChance = Math.min(0.5,
       BALANCE.clickCritChance + 0.04 * talentCount(state, 'heavyPaws'));
-    const crit = hit && rng() < critChance;
+    const crit = rng() < critChance;
     const critMult = BALANCE.clickCritMultiplier
       * (earlyPath(state) === 'goldenClaw' ? BALANCE.earlyGoldenCritMultiplier : 1);
     const value = clickValue(state);
-    let amount = value * comboMult
-      * (hit ? 1 : TAP_RULES.missFactor)
-      * (crit ? critMult : 1);
+    let amount = value * comboMult * (crit ? critMult : 1);
     if (golden) {
       // Golden pays x10 of the un-rushed tap value: stacking x10 on Rush x3/x4
       // made the event route run away from click/auto (balance bot).
@@ -976,7 +1017,7 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
     }
     // Combo Claws talent: every 25th served guest pays a bonus burst.
     const comboStacks = talentCount(state, 'comboClaws');
-    if (hit && serveNo % TAP_RULES.comboRushAt === 0 && comboStacks > 0) {
+    if (serveNo % TAP_RULES.comboRushAt === 0 && comboStacks > 0) {
       combo = true;
       amount += value * 6 * comboStacks
         + potentialCps(state) * 0.8 * comboStacks
@@ -993,9 +1034,9 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
           * baseMultiplier(state) * rushMultiplier(state);
       }
     }
-    const gained = earn(state, Math.max(1, amount)); // a tap never pays +0
+    const gained = earn(state, Math.max(1, amount)); // a served guest never pays +0
     state.totalClicks += 1;
-    if (hit) addBigOrderProgress(state, golden ? 2 : 1, rng);
+    addBigOrderProgress(state, golden ? 2 : 1, rng);
     return { gained, kind: 'serve', blocked: false, crit, combo };
   }
   const st = state.stations[stationId];
@@ -1114,6 +1155,18 @@ export function tick(
 ): TickResult {
   state.timeSec += dtSec;
   state.lastSeenEpochMs = nowEpochMs;
+  // 弹窗停表：模态弹窗打开期间，大单/派对相关截止时刻整体顺延 dt，
+  // 剩余时间冻结（派对倒计时、派对剩余、Rush/黄金爪、大单截止与下一单
+  // 预约都不走字）；自动收入与 combo 衰减照常，关弹窗即恢复。
+  if (tensionPaused && dtSec > 0) {
+    const x0 = tensionOf(state);
+    state.nextEventAtSec += dtSec;
+    if (state.rushUntilSec > state.timeSec - dtSec) state.rushUntilSec += dtSec;
+    if (state.goldenPawUntilSec > state.timeSec - dtSec) state.goldenPawUntilSec += dtSec;
+    if ((x0.partyUntilSec ?? 0) > state.timeSec - dtSec) x0.partyUntilSec = (x0.partyUntilSec ?? 0) + dtSec;
+    if (x0.bigOrder) x0.bigOrder.endsAtSec += dtSec;
+    if (x0.nextBigOrderAtSec != null) x0.nextBigOrderAtSec += dtSec;
+  }
   if (state.tapFrenzy > 0) state.tapFrenzy = Math.max(0, state.tapFrenzy - 0.5 * dtSec);
   // Combo chain decay: sustained ~1.5 taps/s settles near chain 12 (+10%),
   // fast tapping climbs toward the +32% cap, stopping breaks it in seconds.
@@ -1146,7 +1199,8 @@ export function tick(
     spawnBigOrder(state);
   }
   if (x.bigOrder) {
-    const autoRate = Math.min(0.5, managerCount(state) * 0.12);
+    // 弹窗停表期间自动进度也冻结：大单状态整体静止，关弹窗再走。
+    const autoRate = tensionPaused ? 0 : Math.min(0.5, managerCount(state) * 0.12);
     if (autoRate > 0) addBigOrderProgress(state, autoRate * dtSec, rng);
     if (x.bigOrder && state.timeSec >= x.bigOrder.endsAtSec) {
       x.bigOrder = null;
