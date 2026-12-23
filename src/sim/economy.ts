@@ -83,11 +83,14 @@ export const BALANCE = {
   /** UI/bot guidance: prompt prestige at pending >= max(this, 2x current stars);
    *  resetting below that wastes the run (+10%/star). */
   prestigeRecommendedStars: 20,
-  eventIntervalMinSec: 90,
-  eventIntervalMaxSec: 150,
-  firstEventAtSec: 90,
+  // The countdown pill is a promise: when it ends the Cat Party starts
+  // (15s, all income x3). First party at 70s lands in the second minute,
+  // right after the first big order, so minute two has a climax.
+  eventIntervalMinSec: 135,
+  eventIntervalMaxSec: 165,
+  firstEventAtSec: 70,
   rushMultiplier: 3,
-  rushDurationSec: 30,
+  rushDurationSec: 15,
   goldenPawMultiplier: 10,
   goldenPawDurationSec: 15,
   vipTipPotentialCpsSec: 15,
@@ -283,6 +286,132 @@ export function earlyPathSwitchCost(state: GameState): number {
     state.coins * BALANCE.earlySwitchCoinFraction));
 }
 
+// ---------- 张力事件：限时大单 + 猫咪派对 ----------
+// 大单：大客户限时订单，30 秒内服务够数拿赏金（约 20 秒平静收入），
+// 失败只损失赏金、不扣本金。首单在买下首站后 14 秒出现，首局就有紧张
+// 时刻；之后每 55–75 秒一位（从上一单结束起算）。点顾客/手动服务站点
+// 各 +1（金色顾客 +2），店员自动服务缓慢涨进度（封顶 0.5/s，挂机完不成
+// 早期大单，后期也得搭手）。派对：倒计时结束必开 15 秒收益 x3，另有
+// 25% 概率附赠一个旧随机事件（贵宾猫/黄金爪/幸运午睡），事件升级与
+// 天赋不失效。状态存 extra 字段（schema 仍 v1，同 serveCount 先例）。
+export const TENSION = {
+  bigOrderFirstDelaySec: 14,
+  bigOrderIntervalMinSec: 55,
+  bigOrderIntervalMaxSec: 75,
+  bigOrderDurationSec: 30,
+  bigOrderBountySec: 20,
+  bigOrderBaseTarget: 20,
+  bigOrderTargetPerManager: 3,
+  bigOrderTargetCap: 40,
+  partyDurationSec: 15,
+  partyBonusChance: 0.25,
+} as const;
+
+export interface BigOrder {
+  seq: number; target: number; progress: number;
+  bounty: number; endsAtSec: number;
+}
+interface TensionExtra {
+  bigOrder?: BigOrder | null;
+  nextBigOrderAtSec?: number | null;
+  bigOrderSeq?: number;
+  bigOrdersDone?: number;
+  partyUntilSec?: number;
+}
+const tensionOf = (state: GameState): TensionExtra => state as unknown as TensionExtra;
+
+export function bigOrderOf(state: GameState): BigOrder | null {
+  return tensionOf(state).bigOrder ?? null;
+}
+export function partyLeftSec(state: GameState): number {
+  return Math.max(0, (tensionOf(state).partyUntilSec ?? 0) - state.timeSec);
+}
+export function partyActive(state: GameState): boolean {
+  return partyLeftSec(state) > 0;
+}
+
+/** Calm income rate (auto + ~1.2 taps/s, no Rush/Party): the bounty ruler.
+ *  Bounty = 20s of this, so a big order is a burst, never a money printer. */
+export function calmIncomeRate(state: GameState): number {
+  // Tap component is capped against auto income: an uncapped click ruler
+  // let the tap build farm bounties worth minutes of auto income
+  // (balance bot: click route ran 9x the auto route).
+  const auto = autoCps(state);
+  const tap = Math.min(clickValueBase(state, true, true, false) * 1.2, auto * 0.3 + 1.25);
+  return auto + tap;
+}
+
+// 场景演出板：tick/click/buy 把最新张力状态与最近一次事件写进来，
+// CafeScene 轮询读（场景拿不到 state 本体）。seq 变化 = 新事件发生。
+export interface TensionBoard {
+  partyInSec: number; partyLeftSec: number; partyMult: number;
+  order: (BigOrder & { leftSec: number }) | null;
+  lastKind: 'party' | 'bigOrderSpawn' | 'bigOrderDone' | 'bigOrderFailed' | '';
+  lastSeq: number; lastBounty: number; lastBonus: string; lastBonusCoins: number;
+}
+const board: TensionBoard = {
+  partyInSec: 0, partyLeftSec: 0, partyMult: 3, order: null,
+  lastKind: '', lastSeq: 0, lastBounty: 0, lastBonus: '', lastBonusCoins: 0,
+};
+let boardSeq = 0;
+function publishBoard(state: GameState, kind?: TensionBoard['lastKind'],
+  bounty = 0, bonus = '', bonusCoins = 0): void {
+  const order = bigOrderOf(state);
+  board.partyInSec = Math.max(0, state.nextEventAtSec - state.timeSec);
+  board.partyLeftSec = partyLeftSec(state);
+  board.partyMult = hasUpgrade(state, 'rushHourPlus') ? 4 : BALANCE.rushMultiplier;
+  board.order = order
+    ? { ...order, leftSec: Math.max(0, order.endsAtSec - state.timeSec) } : null;
+  if (kind) {
+    board.lastKind = kind;
+    board.lastSeq = ++boardSeq;
+    board.lastBounty = bounty;
+    board.lastBonus = bonus;
+    board.lastBonusCoins = bonusCoins;
+  }
+}
+export function getTensionBoard(): TensionBoard {
+  return { ...board, order: board.order ? { ...board.order } : null };
+}
+
+function scheduleNextBigOrder(state: GameState, rng: () => number): void {
+  const span = TENSION.bigOrderIntervalMaxSec - TENSION.bigOrderIntervalMinSec;
+  tensionOf(state).nextBigOrderAtSec = state.timeSec
+    + TENSION.bigOrderIntervalMinSec + rng() * span;
+}
+
+function spawnBigOrder(state: GameState): void {
+  const x = tensionOf(state);
+  x.bigOrderSeq = (x.bigOrderSeq ?? 0) + 1;
+  x.bigOrder = {
+    seq: x.bigOrderSeq,
+    target: Math.min(TENSION.bigOrderTargetCap,
+      TENSION.bigOrderBaseTarget + managerCount(state) * TENSION.bigOrderTargetPerManager),
+    progress: 0,
+    bounty: Math.max(1, Math.round(calmIncomeRate(state) * TENSION.bigOrderBountySec)),
+    endsAtSec: state.timeSec + TENSION.bigOrderDurationSec,
+  };
+  x.nextBigOrderAtSec = null;
+  publishBoard(state, 'bigOrderSpawn', x.bigOrder.bounty);
+}
+
+/** Add serve progress; completes (and pays) the moment the target is met. */
+function addBigOrderProgress(state: GameState, n: number, rng: () => number): void {
+  const x = tensionOf(state);
+  const order = x.bigOrder;
+  if (!order || n <= 0) return;
+  order.progress += n;
+  if (order.progress >= order.target) {
+    const bounty = earn(state, order.bounty);
+    x.bigOrdersDone = (x.bigOrdersDone ?? 0) + 1;
+    x.bigOrder = null;
+    scheduleNextBigOrder(state, rng);
+    publishBoard(state, 'bigOrderDone', bounty);
+  } else {
+    publishBoard(state);
+  }
+}
+
 export const EVENTS: EventDef[] = [
   { id: 'rushHour', name: 'Rush Hour', nameKey: 'event.rushHour.name', descKey: 'event.rushHour.desc', durationSec: BALANCE.rushDurationSec },
   { id: 'vipCat', name: 'VIP Cat', nameKey: 'event.vipCat.name', descKey: 'event.vipCat.desc', durationSec: 0 },
@@ -427,6 +556,24 @@ export function migrateSave(raw: unknown, nowEpochMs: number = Date.now()): Game
       merged.tapFrenzy = typeof data.tapFrenzy === 'number' ? data.tapFrenzy : 0;
       const ep = (data as { earlyPath?: unknown }).earlyPath;
       setEarlyPath(merged, ep === 'goldenClaw' || ep === 'quickPaws' ? ep : null);
+      // Tension fields (big order / party): keep sane numbers, drop the rest
+      // so a stale or hand-edited save can never wedge the event clocks.
+      const tx = tensionOf(merged);
+      const rawOrder = (data as TensionExtra).bigOrder;
+      tx.bigOrder = rawOrder && typeof rawOrder === 'object'
+        && [rawOrder.target, rawOrder.progress, rawOrder.bounty, rawOrder.endsAtSec]
+          .every((v) => typeof v === 'number' && Number.isFinite(v))
+        ? { seq: rawOrder.seq ?? 0, target: rawOrder.target, progress: rawOrder.progress,
+            bounty: rawOrder.bounty, endsAtSec: rawOrder.endsAtSec }
+        : null;
+      const rawNext = (data as TensionExtra).nextBigOrderAtSec;
+      tx.nextBigOrderAtSec = typeof rawNext === 'number' && Number.isFinite(rawNext) ? rawNext : null;
+      tx.bigOrderSeq = typeof (data as TensionExtra).bigOrderSeq === 'number'
+        ? (data as TensionExtra).bigOrderSeq : 0;
+      tx.bigOrdersDone = typeof (data as TensionExtra).bigOrdersDone === 'number'
+        ? (data as TensionExtra).bigOrdersDone : 0;
+      tx.partyUntilSec = typeof (data as TensionExtra).partyUntilSec === 'number'
+        ? (data as TensionExtra).partyUntilSec : 0;
       return merged;
     }
     default:
@@ -648,7 +795,10 @@ export function guestServiceCps(state: GameState, includeAd = true): number {
  *  Rush is a tapping/station frenzy). Top counter + cards use this. */
 export function effectiveAutoCps(state: GameState): number {
   const guest = guestServiceCps(state);
-  return (autoCps(state) - guest) * rushMultiplier(state) + guest;
+  // Cat Party is "all income x3" — guest service included. Combo mini-Rush
+  // and other Rush windows keep the old rule (guest pace unchanged).
+  const guestMult = partyActive(state) ? rushMultiplier(state) : 1;
+  return (autoCps(state) - guest) * rushMultiplier(state) + guest * guestMult;
 }
 
 /** Effective automated coins/sec (excl. Rush Hour; incl. guest service). */
@@ -673,7 +823,8 @@ export function stationAutoCps(state: GameState, id: StationId): number {
   const managedRaw = STATIONS.reduce((sum, s) => sum
     + (state.stations[s.id].manager ? stationRawOutput(state, s.id, true) : 0), 0);
   const share = managedRaw > 0 ? stationRawOutput(state, id, true) / managedRaw : 0;
-  return own + guestServiceCps(state) * share;
+  const guestMult = partyActive(state) ? rushMultiplier(state) : 1;
+  return own + guestServiceCps(state) * share * guestMult;
 }
 
 /** Effective value of one main "serve guest" click right now. */
@@ -705,8 +856,15 @@ export function stationCost(state: GameState, id: StationId, count = 1): number 
 export function buyStation(state: GameState, id: StationId, count = 1): BuyResult {
   const cost = stationCost(state, id, count);
   if (state.coins < cost) return { ok: false, cost, reason: 'insufficient' };
+  const firstStation = STATIONS.every((s) => state.stations[s.id].owned === 0);
   state.coins -= cost;
   state.stations[id].owned += count;
+  // First big order lands 14s after the first station: tension in minute one.
+  const x = tensionOf(state);
+  if (firstStation && !x.bigOrder && x.nextBigOrderAtSec == null) {
+    x.nextBigOrderAtSec = state.timeSec + TENSION.bigOrderFirstDelaySec;
+  }
+  publishBoard(state);
   return { ok: true, cost };
 }
 
@@ -837,6 +995,7 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
     }
     const gained = earn(state, Math.max(1, amount)); // a tap never pays +0
     state.totalClicks += 1;
+    if (hit) addBigOrderProgress(state, golden ? 2 : 1, rng);
     return { gained, kind: 'serve', blocked: false, crit, combo };
   }
   const st = state.stations[stationId];
@@ -847,54 +1006,59 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
   const gained = earn(state, manualPayout(state, stationId));
   st.manualCooldownSec = BALANCE.manualCooldownSec;
   state.totalClicks += 1;
+  addBigOrderProgress(state, 1, rng);
   return { gained, kind: 'station', stationId, blocked: false };
 }
 
 // ----------------------------------------------------------------- tick ---
 
 function fireEvent(state: GameState, rng: () => number, nowEpochMs: number): { event: EventId; coins: number } {
-  const event = EVENTS[Math.floor(rng() * EVENTS.length)]!.id;
+  // The countdown pill promises a Cat Party, so the party is guaranteed:
+  // 15s of x3 on everything (guest service included). 30% of parties also
+  // roll one legacy bonus event so event upgrades/talents/specs stay live.
+  // Returned id 'catParty' is deliberately outside EventId: main.ts ignores
+  // unknown ids (no stale DOM banner), the scene stages the party itself
+  // from the tension board.
   state.eventsSeen += 1;
   let coins = 0;
+  let bonus = '';
   const longEvents = 1 + 0.6 * talentCount(state, 'longEvents');
-  switch (event) {
-    case 'rushHour':
-      state.rushUntilSec = state.timeSec
-        + (hasUpgrade(state, 'rushHourPlus') ? 45 : BALANCE.rushDurationSec) * longEvents;
-      break;
-    case 'goldenPaw':
+  // Longer Parties extends the party a little, capped: uncapped stacking
+  // made the event route live in a permanent x4 (balance bot, 4.4x spread).
+  const partyDur = (hasUpgrade(state, 'rushHourPlus') ? 20 : TENSION.partyDurationSec)
+    + Math.min(9, 3 * talentCount(state, 'longEvents'));
+  tensionOf(state).partyUntilSec = state.timeSec + partyDur;
+  state.rushUntilSec = Math.max(state.rushUntilSec, state.timeSec + partyDur);
+  if (rng() < Math.min(0.65, TENSION.partyBonusChance + 0.08 * talentCount(state, 'vipFeast'))) {
+    bonus = (['vipCat', 'goldenPaw', 'luckyNap'] as const)[Math.floor(rng() * 3)]!;
+    state.eventsSeen += 1;
+    if (bonus === 'goldenPaw') {
       state.goldenPawUntilSec = state.timeSec
         + (hasUpgrade(state, 'goldenPawPlus') ? 25 : BALANCE.goldenPawDurationSec) * longEvents;
-      break;
-    case 'vipCat': {
+    } else if (bonus === 'vipCat') {
       let tip = Math.max(BALANCE.vipTipMin, potentialCps(state) * BALANCE.vipTipPotentialCpsSec)
         * baseMultiplier(state)
         * (hasUpgrade(state, 'vipMagnet') ? 2 : 1)
         * (1 + 1.0 * talentCount(state, 'vipFeast'));
-      // VIP Slice specialization: the VIP also buys 450s of that station.
-      for (const s of STATIONS) {
-        if (hasSpecKind(state, s.id, 'vipLink')) {
-          tip += stationRawOutput(state, s.id) * BALANCE.specVipLinkSec * baseMultiplier(state);
+      // VIP Slice specialization: the VIP also buys 380s of that station.
+      for (const st of STATIONS) {
+        if (hasSpecKind(state, st.id, 'vipLink')) {
+          tip += stationRawOutput(state, st.id) * BALANCE.specVipLinkSec * baseMultiplier(state);
         }
       }
       coins = earn(state, tip);
-      // VIP Feast chains the visit into a mini Rush Hour.
-      if (talentCount(state, 'vipFeast') > 0) {
-        state.rushUntilSec = Math.max(state.rushUntilSec, state.timeSec + 8);
-      }
-      break;
-    }
-    case 'luckyNap':
+    } else {
       // Return-hook: offline rate doubles for returns within the charge window.
       state.luckyNapUntilEpochMs = nowEpochMs + BALANCE.luckyNapChargeHours * 3600 * 1000;
-      break;
+    }
   }
   const span = BALANCE.eventIntervalMaxSec - BALANCE.eventIntervalMinSec;
-  const interval = (BALANCE.eventIntervalMinSec + rng() * span)
+  const interval = Math.max(75, (BALANCE.eventIntervalMinSec + rng() * span)
     * (hasUpgrade(state, 'vipMagnet') ? 0.8 : 1)
-    / (1 + 0.35 * talentCount(state, 'eventMagnet'));
+    / (1 + 0.35 * talentCount(state, 'eventMagnet')));
   state.nextEventAtSec = state.timeSec + interval;
-  return { event, coins };
+  publishBoard(state, 'party', 0, bonus, coins);
+  return { event: 'catParty' as unknown as EventId, coins };
 }
 
 export function achievementMetricValue(state: GameState, metric: AchievementDef['metric']): number {
@@ -969,6 +1133,28 @@ export function tick(
     event = fired.event;
     eventCoins = fired.coins;
   }
+  // Big order clock: spawn when due (old saves with a station get one soon),
+  // managers trickle progress, expiry only loses the bounty.
+  const x = tensionOf(state);
+  const hasStation = STATIONS.some((s) => state.stations[s.id].owned > 0);
+  if (hasStation && !x.bigOrder && x.nextBigOrderAtSec == null
+      && (x.bigOrderSeq ?? 0) === 0) {
+    x.nextBigOrderAtSec = state.timeSec + 10; // pre-tension save: first order soon
+  }
+  if (hasStation && !x.bigOrder && x.nextBigOrderAtSec != null
+      && state.timeSec >= x.nextBigOrderAtSec) {
+    spawnBigOrder(state);
+  }
+  if (x.bigOrder) {
+    const autoRate = Math.min(0.5, managerCount(state) * 0.12);
+    if (autoRate > 0) addBigOrderProgress(state, autoRate * dtSec, rng);
+    if (x.bigOrder && state.timeSec >= x.bigOrder.endsAtSec) {
+      x.bigOrder = null;
+      scheduleNextBigOrder(state, rng);
+      publishBoard(state, 'bigOrderFailed');
+    }
+  }
+  publishBoard(state);
   return {
     autoEarned,
     event,
@@ -1006,6 +1192,12 @@ export function prestige(state: GameState, rng: () => number = Math.random): Pre
   state.rushUntilSec = 0;
   state.goldenPawUntilSec = 0;
   state.adBoostUntilSec = 0;
+  // Tension resets with the run: party clock restarts, big order re-arms
+  // on the next first-station buy.
+  const tx = tensionOf(state);
+  tx.bigOrder = null;
+  tx.nextBigOrderAtSec = null;
+  tx.partyUntilSec = 0;
   // Stratified draft: one talent per build route, so every prestige is a
   // real route decision and draft luck cannot decide the run.
   const offer = (['click', 'auto', 'event'] as const).map((route) => {
@@ -1017,8 +1209,9 @@ export function prestige(state: GameState, rng: () => number = Math.random): Pre
     [offer[i], offer[j]] = [offer[j]!, offer[i]!];
   }
   state.pendingTalentOffer = offer;
-  const span = BALANCE.eventIntervalMaxSec - BALANCE.eventIntervalMinSec;
-  state.nextEventAtSec = state.timeSec + BALANCE.eventIntervalMinSec + rng() * span;
+  // First party of the new run comes sooner (55-75s): minute two climax again.
+  state.nextEventAtSec = state.timeSec + 55 + rng() * 20;
+  publishBoard(state);
   checkAchievements(state);
   return { ok: true, starsGained: gained, talentOffer: offer };
 }

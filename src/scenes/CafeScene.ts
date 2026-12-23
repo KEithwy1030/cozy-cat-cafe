@@ -7,7 +7,8 @@ import {
   ASSET_PATHS, CAT_FALLBACK_COLORS, GUEST_BUBBLES, GUEST_HATS, GUEST_OUTFITS,
   STATION_IDS, STATION_VISUAL, type StationId,
 } from '../assets';
-import { TAP_RULES, setTapVerdict } from '../sim/economy';
+import { TAP_RULES, getTensionBoard, setTapVerdict } from '../sim/economy';
+import { t } from '../ui/i18n';
 import { fx, type FxEvent } from './bridge';
 
 const W = 960, H = 720;
@@ -77,6 +78,18 @@ export class CafeScene extends Phaser.Scene {
   private chain = 0;
   private chainShown = false;
   private miniRushUntil = 0;
+  // 张力演出：大客户 VIP + 派对（状态来自 economy 演出板轮询）
+  private partyPill!: Phaser.GameObjects.Text;
+  private partyOn = false;
+  private confettiEmitter!: Phaser.GameObjects.Particles.ParticleEmitter;
+  private coinRainEmitter!: Phaser.GameObjects.Particles.ParticleEmitter;
+  private danceTweens: Phaser.Tweens.Tween[] = [];
+  private vip: {
+    seq: number; c: Phaser.GameObjects.Container; img: Phaser.GameObjects.Image;
+    label: Phaser.GameObjects.Text; timer: Phaser.GameObjects.Text;
+    bountyTxt: Phaser.GameObjects.Text; bar: Phaser.GameObjects.Graphics;
+    shownProgress: number; leaving: boolean;
+  } | null = null;
   private coinPool: Phaser.GameObjects.Image[] = [];
   private floaterPool: Phaser.GameObjects.Text[] = [];
   private onPointerDown = (e: PointerEvent): void => this.judgeTap(e);
@@ -138,6 +151,29 @@ export class CafeScene extends Phaser.Scene {
     this.hint = this.add.text(SLOTS[0].x, SLOTS[0].y - 245, '👇', { fontSize: '44px' })
       .setOrigin(0.5).setDepth(63);
     this.tweens.add({ targets: this.hint, y: this.hint.y + 16, duration: 420, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+
+    // 派对药丸（DOM 药丸下方）：写清派对是什么——收益×3，不只是倒计时
+    this.partyPill = this.add.text(W - 14, 56, '', {
+      fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '21px', color: '#ffe9a8',
+      backgroundColor: 'rgba(74,50,32,.78)', padding: { x: 14, y: 6 },
+    }).setOrigin(1, 0).setDepth(63);
+    // 彩带雨 + 金币雨（派对/大单完成时开，截图密度拉满）
+    const confettiColors = [0xf2a7bb, 0xffd75d, 0x8fd0a8, 0x8ab6e6, 0xd8a7e6, 0xff9d6b];
+    this.confettiEmitter = this.add.particles(0, 0, 'confetti', {
+      x: { min: 0, max: W }, y: -16, lifespan: { min: 2400, max: 3800 },
+      speedY: { min: 120, max: 250 }, speedX: { min: -70, max: 70 },
+      rotate: { min: 0, max: 360 }, scale: { min: 0.7, max: 1.15 },
+      frequency: 34, quantity: 3, emitting: false,
+      tint: { onEmit: () => Phaser.Utils.Array.GetRandom(confettiColors) },
+    }).setDepth(58);
+    this.coinRainEmitter = this.add.particles(0, 0, coinKey, {
+      x: { min: 0, max: W }, y: -24, lifespan: { min: 1400, max: 2100 },
+      speedY: { min: 250, max: 430 }, speedX: { min: -30, max: 30 },
+      rotate: { min: 0, max: 360 }, scale: { start: 0.34, end: 0.24 },
+      frequency: 58, quantity: 2, emitting: false,
+    }).setDepth(57);
+    this.time.addEvent({ delay: 120, loop: true, callback: () => this.pollTension() });
+    this.pollTension();
 
     // 顾客进店：先来 3 位，之后保持队列有位就补（Rush 时补得更快）
     for (let i = 0; i < 4; i++) this.time.delayedCall(i * 300, () => this.spawnGuest());
@@ -315,7 +351,7 @@ export class CafeScene extends Phaser.Scene {
     });
     this.assignSlots();
     // 补位：Rush 中更快
-    const refill = this.time.now < this.miniRushUntil ? 60 : 130;
+    const refill = this.partyOn ? 40 : this.time.now < this.miniRushUntil ? 60 : 130;
     this.time.delayedCall(refill, () => this.spawnGuest());
   }
 
@@ -599,6 +635,177 @@ export class CafeScene extends Phaser.Scene {
       this.prevOwned = this.owned.size;
       this.prevManagers = this.managers.size;
     }
+  }
+
+  // ---------- 张力演出：限时大单 + 猫咪派对 ----------
+  private fmtCoins(n: number): string {
+    const units: [number, string][] = [[1e15, 'Qa'], [1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']];
+    for (const [v, u] of units) if (n >= v) return `${(n / v).toFixed(n / v >= 100 ? 0 : 1)}${u}`;
+    return `${Math.round(n)}`;
+  }
+
+  private pollTension(): void {
+    const b = getTensionBoard();
+    // 药丸：派对中显示剩余，平时显示倒计时，两者都写清收益倍率
+    if (b.partyLeftSec > 0) {
+      this.partyPill.setText(t('event.party.pillActive',
+        { mult: b.partyMult, n: Math.ceil(b.partyLeftSec) }))
+        .setBackgroundColor('#b5524a').setColor('#ffffff');
+    } else if (b.partyInSec > 0) {
+      this.partyPill.setText(t('event.party.pill',
+        { mult: b.partyMult, n: Math.ceil(b.partyInSec) }))
+        .setBackgroundColor('rgba(74,50,32,.78)').setColor('#ffe9a8');
+    } else {
+      this.partyPill.setText('');
+    }
+    // 派对开关（状态边沿触发，刷新页面正赶上派对也照常演出）
+    if (b.partyLeftSec > 0 && !this.partyOn) this.startParty(b.partyMult, b.partyLeftSec, b);
+    else if (b.partyLeftSec <= 0 && this.partyOn) this.endParty();
+    // 大单：出现/进度/结算
+    if (b.order) {
+      if (!this.vip || this.vip.seq !== b.order.seq) this.spawnVip(b.order);
+      else this.updateVip(b.order);
+    } else if (this.vip && !this.vip.leaving) {
+      if (b.lastKind === 'bigOrderDone') this.resolveVip(true, b.lastBounty);
+      else if (b.lastKind === 'bigOrderFailed') this.resolveVip(false, 0);
+      else { this.vip.c.destroy(); this.vip = null; } // 声望重置等：静默撤场
+    }
+  }
+
+  private spawnVip(order: { seq: number; target: number; progress: number; bounty: number; leftSec: number }): void {
+    this.vip?.c.destroy();
+    const c = this.add.container(W + 100, 618).setDepth(27);
+    const shadow = this.add.ellipse(0, 2, 118, 24, 0x5a3a20, 0.3);
+    const ring = this.add.graphics();
+    ring.lineStyle(6, 0xf5c542, 0.95); ring.strokeEllipse(0, 2, 132, 32);
+    this.tweens.add({ targets: ring, alpha: 0.35, scale: 1.16, duration: 420, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    const img = this.add.image(0, -98, this.catKey('cat-manager-2', 7));
+    this.fitHeight(img, 196);
+    img.setTint(0xffe2a8);
+    const gear = this.customerGear(8, true).setScale(196 / 168);
+    const briefcase = this.add.text(74, -58, '🧳', { fontSize: '46px' }).setOrigin(0.5);
+    this.tweens.add({ targets: img, y: -106, duration: 540, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    // 头顶气泡：进度 + 倒计时 + 赏金，一眼看清紧张在哪
+    const bubble = this.add.container(-8, -268);
+    const bg = this.add.graphics();
+    bg.fillStyle(0xfff8ee, 0.98); bg.fillRoundedRect(-112, -62, 224, 124, 22);
+    bg.lineStyle(5, 0xf5c542, 1); bg.strokeRoundedRect(-112, -62, 224, 124, 22);
+    bg.fillTriangle(-12, 60, 16, 60, 2, 82);
+    const label = this.add.text(0, -38, '', {
+      fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '27px', color: '#8a5a3b',
+    }).setOrigin(0.5);
+    const timer = this.add.text(0, -2, '', {
+      fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '34px', color: '#b5524a',
+    }).setOrigin(0.5);
+    const bountyTxt = this.add.text(0, 34, '', {
+      fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '23px', color: '#c9931a',
+    }).setOrigin(0.5);
+    bubble.add([bg, label, timer, bountyTxt]);
+    this.tweens.add({ targets: bubble, scale: 1.05, duration: 480, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    const bar = this.add.graphics().setPosition(-8, -188);
+    c.add([shadow, ring, img, gear, briefcase, bar, bubble]);
+    this.vip = { seq: order.seq, c, img, label, timer, bountyTxt, bar, shownProgress: -1, leaving: false };
+    this.tweens.add({ targets: c, x: 856, duration: 620, ease: 'Sine.easeOut' });
+    this.celebrate(t('event.bigOrder.name'), t('event.bigOrder.arrive', {
+      target: order.target, seconds: Math.ceil(order.leftSec), bounty: this.fmtCoins(order.bounty),
+    }));
+    this.updateVip(order);
+  }
+
+  private updateVip(order: { target: number; progress: number; bounty: number; leftSec: number }): void {
+    const v = this.vip;
+    if (!v || v.leaving) return;
+    const done = Math.min(order.target, Math.floor(order.progress));
+    v.label.setText(t('event.bigOrder.progress', { progress: done, target: order.target }));
+    const left = Math.ceil(order.leftSec);
+    v.timer.setText(`⏰ ${left}s`).setColor(left <= 10 ? '#d92b2b' : '#b5524a');
+    v.bountyTxt.setText(t('event.bigOrder.bounty', { bounty: this.fmtCoins(order.bounty) }));
+    const ratio = Math.min(1, order.progress / order.target);
+    v.bar.clear();
+    v.bar.fillStyle(0x5a3a20, 0.55); v.bar.fillRoundedRect(-100, -8, 200, 16, 8);
+    v.bar.fillStyle(ratio > 0.75 ? 0xf5c542 : 0x7fb069, 0.98);
+    v.bar.fillRoundedRect(-100, -8, Math.max(16, 200 * ratio), 16, 8);
+    if (done !== v.shownProgress) {
+      v.shownProgress = done;
+      if (done > 0) this.tweens.add({ targets: v.c, scale: 1.07, duration: 110, yoyo: true, ease: 'Quad.easeOut' });
+    }
+    if (left <= 10) v.c.setX(856 + Math.sin(this.time.now / 55) * 3); // 末段抖动催人
+  }
+
+  private resolveVip(done: boolean, bounty: number): void {
+    const v = this.vip;
+    if (!v) return;
+    v.leaving = true;
+    const { x, y } = v.c;
+    if (done) {
+      // 截图时刻：金币雨 + 彩带 + 横幅 + 全场跳
+      this.coinRainEmitter.start();
+      this.confettiEmitter.start();
+      this.time.delayedCall(1500, () => { if (!this.partyOn) { this.coinRainEmitter.stop(); this.confettiEmitter.stop(); } });
+      this.celebrate(t('event.bigOrder.done'),
+        t('event.bigOrder.doneSub', { bounty: this.fmtCoins(bounty) }));
+      this.flyCoins(x, y - 120, 10);
+      this.coinEmitter.explode(26, x, y - 110);
+      v.label.setText('💛💛💛'); v.timer.setText(`+${this.fmtCoins(bounty)} 🪙`);
+      this.tweens.add({ targets: v.c, y: y - 44, duration: 220, yoyo: true, repeat: 2, ease: 'Quad.easeOut' });
+      this.tweens.add({
+        targets: v.c, x: W + 120, duration: 1100, delay: 650, ease: 'Sine.easeIn',
+        onComplete: () => { v.c.destroy(); if (this.vip === v) this.vip = null; },
+      });
+    } else {
+      v.img.setTint(0xbfb3a4);
+      v.label.setText('💨'); v.timer.setText(''); v.bountyTxt.setText('');
+      this.floater(W / 2, 300, t('event.bigOrder.failed'), 27, '#d8c8b0');
+      this.tweens.add({
+        targets: v.c, x: -120, duration: 1300, delay: 250, ease: 'Sine.easeIn',
+        onComplete: () => { v.c.destroy(); if (this.vip === v) this.vip = null; },
+      });
+    }
+  }
+
+  private startParty(mult: number, leftSec: number,
+    b: { lastBonus: string; lastBonusCoins: number }): void {
+    this.partyOn = true;
+    this.tweens.add({ targets: this.rushOverlay, alpha: 0.22, duration: 500 });
+    this.confettiEmitter.start();
+    this.coinRainEmitter.start();
+    this.celebrate(t('event.party.name'),
+      t('event.party.desc', { mult, seconds: Math.ceil(leftSec) }));
+    if (b.lastBonus === 'vipCat') {
+      this.floater(W / 2, 330, `${t('event.vipCat.title')} +${this.fmtCoins(b.lastBonusCoins)} 🪙`, 32, '#ffd75d');
+    } else if (b.lastBonus === 'goldenPaw') {
+      this.floater(W / 2, 330, t('event.goldenPaw.title'), 32, '#ffd75d');
+    } else if (b.lastBonus === 'luckyNap') {
+      this.floater(W / 2, 330, t('event.luckyNap.title'), 32, '#d8e6f6');
+    }
+    // 顾客涌入：队列立刻补满 + 背景客全显 + 路人连串进店
+    while (this.queue.length < SLOTS.length) this.spawnGuest();
+    this.ambient.forEach((c) => c.setVisible(true).setAlpha(1));
+    for (let i = 0; i < 3; i++) this.time.delayedCall(i * 450, () => { if (this.partyOn) this.spawnWalker(); });
+    // 全场猫跳舞：队列/店员/店长/背景客一起左右摇摆
+    const dancers: Phaser.GameObjects.Container[] = [
+      ...this.queue.map((g) => g.c), ...this.staff.map((c) => c.c),
+      this.owner, ...this.ambient,
+    ];
+    dancers.forEach((c, i) => {
+      this.danceTweens.push(this.tweens.add({
+        targets: c, rotation: i % 2 ? 0.07 : -0.07,
+        duration: 240 + (i % 4) * 35, yoyo: true, repeat: -1,
+        delay: i * 45, ease: 'Sine.easeInOut',
+      }));
+    });
+  }
+
+  private endParty(): void {
+    this.partyOn = false;
+    this.tweens.add({ targets: this.rushOverlay, alpha: 0, duration: 700 });
+    this.confettiEmitter.stop();
+    this.coinRainEmitter.stop();
+    this.danceTweens.forEach((tw) => tw.stop());
+    this.danceTweens = [];
+    [...this.queue.map((g) => g.c), ...this.staff.map((c) => c.c), this.owner, ...this.ambient]
+      .forEach((c) => c.setRotation(0));
+    this.ambient.forEach((c, i) => c.setVisible(i < this.ambientShown));
   }
 
   // ---------- combo ----------
@@ -1079,6 +1286,7 @@ export class CafeScene extends Phaser.Scene {
       g.fillStyle = '#c9931a'; g.font = 'bold 20px sans-serif';
       g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('¢', 20, 21);
     });
+    mk('confetti', 14, 8, (g) => { g.fillStyle = '#f2a7bb'; g.fillRect(0, 0, 5, 8); g.fillStyle = '#ffd75d'; g.fillRect(5, 0, 4, 8); g.fillStyle = '#8fd0a8'; g.fillRect(9, 0, 5, 8); });
     mk('star-fallback', 40, 40, (g) => {
       g.fillStyle = '#ffd75d'; g.font = '34px sans-serif';
       g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('★', 20, 22);

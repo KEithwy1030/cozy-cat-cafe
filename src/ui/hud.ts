@@ -51,7 +51,8 @@ export interface SettingsView { lang: string; sound: boolean; music: boolean }
 interface GoalState {
   index: number; id: string; title: string; reward: string;
   frac: number; progress: string; ready: boolean;
-  tutorialKey?: string; target: HTMLElement | null;
+  tutorialKey?: string; tutorialVars?: Record<string, string | number>;
+  target: HTMLElement | null;
 }
 const GOAL_IDS = ['tap', 'buyFirst', 'grow', 'staff', 'expand', 'prestige', 'done'];
 const TUTORIAL_DONE_KEY = 'cozy-cat-cafe:tutorial-done';
@@ -97,6 +98,15 @@ export class Hud {
     // 底部提示与真实目标一致：点排队的顾客（不是点咖啡馆）
     const hint = t('ui.tapHint');
     $('tap-hint').textContent = hint === 'ui.tapHint' ? 'Tap the customers in line to earn coins!' : hint;
+    $('rate-pill').title = t('hud.rateHelp');
+    $('star-pill').title = t('hud.starHelp');
+    let starLabel = document.getElementById('star-label');
+    if (!starLabel) {
+      starLabel = document.createElement('small');
+      starLabel.id = 'star-label';
+      $('star-pill').append(starLabel);
+    }
+    starLabel.textContent = t('hud.starLabel');
     $('boost-double').textContent = t('boost.double');
     $('boost-instant').textContent = t('boost.instant');
     document.querySelectorAll<HTMLElement>('.tab').forEach((el) => {
@@ -139,6 +149,8 @@ export class Hud {
     $('coins').textContent = fmt(v.coins);
     $('rate').textContent = t('hud.perSecond', { n: fmtRate(v.perSecond) });
     $('stars').textContent = fmt(v.stars);
+    const starLabel = document.getElementById('star-label');
+    if (starLabel) starLabel.style.display = v.stars > 0 ? 'none' : '';
     const dbl = $('boost-double') as HTMLButtonElement;
     if (v.boostLeftSec > 0) { dbl.disabled = true; dbl.textContent = t('boost.active', { n: fmtTime(v.boostLeftSec) }); }
     else if (dbl.disabled) { dbl.disabled = false; dbl.textContent = t('boost.double'); }
@@ -217,6 +229,7 @@ export class Hud {
       btn.className = 'big-btn';
       btn.textContent = u.owned ? `✓ ${t('upgrade.owned')}` : `🪙 ${fmt(u.cost)}`;
       btn.disabled = u.owned || v.coins < u.cost;
+      if (!btn.disabled && this.goalIndex >= 1 && this.goalIndex <= 4) btn.classList.add('muted');
       btn.addEventListener('click', () => this.cb.onUpgrade(u.id));
       card.append(btn);
       page.append(card);
@@ -302,18 +315,23 @@ export class Hud {
       #goal-bar.pop{animation:goalPop .45s ease}
       @keyframes goalPop{35%{transform:scale(1.025);background:#ffe9a8}}
       .goal-main{flex:1;min-width:0}
-      .goal-line{display:flex;gap:8px;align-items:baseline;white-space:nowrap;overflow:hidden}
-      #goal-label{font-weight:900;color:var(--red);font-size:13px;flex:none}
-      #goal-title{font-weight:900;font-size:15.5px;overflow:hidden;text-overflow:ellipsis}
+      .goal-line{display:flex;gap:8px;align-items:flex-start}
+      #goal-label{font-weight:900;color:var(--red);font-size:13px;flex:none;padding-top:2px}
+      #goal-title{font-weight:900;font-size:15.5px;flex:1;min-width:0;line-height:1.25;
+        overflow-wrap:break-word}
       #goal-bar.ready #goal-title{color:var(--green)}
-      #goal-progress{margin-left:auto;font-weight:900;color:var(--brown);flex:none;
+      #goal-progress{margin-left:auto;font-weight:900;color:var(--brown);flex:none;padding-top:2px;
         font-size:13.5px;font-variant-numeric:tabular-nums}
       .goal-sub{display:flex;gap:10px;align-items:center;margin-top:3px}
       .goal-track{flex:1;min-width:56px;height:10px;background:#f0e2c4;border-radius:99px;overflow:hidden}
       #goal-fill{height:100%;width:0;border-radius:99px;transition:width .35s;
         background:linear-gradient(90deg,var(--gold),var(--green))}
-      #goal-reward{font-size:12.5px;font-weight:800;color:var(--ink-dim);
-        white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:62%}
+      #goal-reward{font-size:12.5px;font-weight:800;color:var(--ink-dim);flex:1;min-width:0;
+        text-align:right;line-height:1.3;overflow-wrap:break-word}
+      #star-label{font-size:11px;font-weight:900;opacity:.85}
+      .buy-btn.muted,.hire-btn.muted{background:#e6d9bd;color:#a68f66;
+        box-shadow:0 3px 0 #cbb98d}
+      .big-btn.muted{background:#e6d9bd;color:#a68f66;box-shadow:0 4px 0 #cbb98d}
       #tutorial-bubble{position:fixed;z-index:70;display:none;max-width:min(252px,74vw);
         background:var(--ink);color:var(--cream);font-weight:800;font-size:13.5px;line-height:1.35;
         border-radius:14px;padding:8px 12px;pointer-events:none;
@@ -381,7 +399,8 @@ export class Hud {
         index: 1, id: 'buyFirst',
         title: t('goal.buyFirst.title', { cost: fmt(first.cost), station: t(`station.${first.id}.name`) }),
         reward: g.ready ? t('goal.ready') : t('goal.buyFirst.reward'),
-        ...g, tutorialKey: 'tutorial.buy',
+        ...g, tutorialKey: g.ready ? 'tutorial.buy' : 'tutorial.earn',
+        tutorialVars: { cur: fmt(Math.min(v.coins, first.cost)), target: fmt(first.cost) },
         target: shopTarget(this.stationEls.get(first.id)?.buy, g.ready),
       };
     }
@@ -401,7 +420,8 @@ export class Hud {
           hireCost: fmt(hireCand.managerCost),
         }),
         reward: g.ready ? t('goal.ready') : t('goal.grow.reward'),
-        ...g, tutorialKey: 'tutorial.buy',
+        ...g, tutorialKey: g.ready ? (glowBuy ? 'tutorial.buy' : 'tutorial.hire') : 'tutorial.earn',
+        tutorialVars: { cur: fmt(Math.min(v.coins, cheapest)), target: fmt(cheapest) },
         target: shopTarget(
           glowBuy ? this.stationEls.get(nextNew.id)?.buy : this.stationEls.get(hireCand.id)?.hire,
           g.ready),
@@ -415,7 +435,9 @@ export class Hud {
         title: t('goal.hire.title', { cost: fmt(hireCand.managerCost) }),
         reward: g.ready ? t('goal.ready') : t('goal.staff.reward'),
         frac: Math.max(g.frac, owned.length / 4, totalUnits / 20),
-        progress: g.progress, ready: g.ready, tutorialKey: 'tutorial.hire',
+        progress: g.progress, ready: g.ready,
+        tutorialKey: g.ready ? 'tutorial.hire' : 'tutorial.earn',
+        tutorialVars: { cur: fmt(Math.min(v.coins, hireCand.managerCost)), target: fmt(hireCand.managerCost) },
         target: shopTarget(this.stationEls.get(hireCand.id)?.hire, g.ready),
       };
     }
@@ -427,7 +449,8 @@ export class Hud {
         reward: ready ? t('goal.ready') : t('goal.expand.reward'),
         frac: Math.max(owned.length / 4, managers / 2),
         progress: t('goal.progressCount', { cur: owned.length, target: 4 }),
-        ready, tutorialKey: ready ? 'tutorial.buy' : undefined,
+        ready, tutorialKey: ready ? 'tutorial.buy' : 'tutorial.earn',
+        tutorialVars: { cur: fmt(Math.min(v.coins, nextNew.cost)), target: fmt(nextNew.cost) },
         target: shopTarget(this.stationEls.get(nextNew.id)?.buy, ready),
       };
     }
@@ -444,7 +467,9 @@ export class Hud {
         frac: ready ? 1 : v.stars === 0 ? Math.min(1, Math.sqrt(v.totalEarned / 1e6)) : 0,
         progress: `+${fmt(v.prestigeGain)} ★`, ready,
         tutorialKey: ready ? 'tutorial.prestige' : undefined,
-        target: document.querySelector<HTMLElement>('.tab[data-tab="prestige"]'),
+        target: ready
+          ? document.querySelector<HTMLElement>('.tab[data-tab="prestige"]')
+          : $('tap-zone'),
       };
     }
     return {
@@ -478,11 +503,16 @@ export class Hud {
     this.goalTitle = g.title;
     this.goalReady = g.ready;
 
-    // 高亮目标按钮（点按区本身不描边，靠气泡箭头+tap-hint）
-    const glow = g.target && g.target.id !== 'tap-zone' ? g.target : null;
+    // 高亮目标按钮：只有买得起且推进当前目标（ready）才发光；
+    // 攒钱阶段一律不发光，非目标的可买键变灰，不抢注意力。
+    const glow = g.ready && g.target && g.target.id !== 'tap-zone' ? g.target : null;
     if (this.glowEl && this.glowEl !== glow) this.glowEl.classList.remove('goal-glow');
     glow?.classList.add('goal-glow');
     this.glowEl = glow;
+    for (const els of this.stationEls.values())
+      for (const btn of [els.buy, els.hire])
+        btn.classList.toggle('muted',
+          g.index >= 1 && g.index <= 4 && !btn.disabled && btn !== glow);
 
     this.renderTutorialBubble(v, g);
   }
@@ -513,7 +543,7 @@ export class Hud {
     const show = Boolean(g.tutorialKey && g.target && !modalOpen
       && !this.tutorialDone.has(g.id) && v.stars === 0);
     if (!show || !g.target || !g.tutorialKey) { bubble.classList.remove('on'); return; }
-    bubble.textContent = `👇 ${this.t(g.tutorialKey)}`;
+    bubble.textContent = `👇 ${this.t(g.tutorialKey, g.tutorialVars)}`;
     bubble.classList.add('on');
     const r = g.target.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) { bubble.classList.remove('on'); return; }
@@ -522,10 +552,17 @@ export class Hud {
     const anchorY = g.target.id === 'tap-zone' ? r.top + r.height * 0.58 : r.top;
     const bw = bubble.offsetWidth, bh = bubble.offsetHeight;
     const x = Math.max(bw / 2 + 6, Math.min(window.innerWidth - bw / 2 - 6, anchorX));
-    const below = anchorY - bh - 14 < 8;
+    const tabs = document.getElementById('tabs')?.getBoundingClientRect();
+    let top = anchorY - bh - 12;
+    let below = anchorY - bh - 14 < 8;
+    if (!below && tabs && g.target.id !== 'tap-zone'
+      && top < tabs.bottom + 4 && r.bottom > tabs.top) below = true; // 不遮页签
+    if (below) top = (g.target.id === 'tap-zone' ? anchorY : r.bottom) + 12;
+    else if (tabs && tabs.top > r.top) top = Math.min(top, tabs.top - bh - 10); // 手机：气泡不压页签
     bubble.classList.toggle('below', below);
+    bubble.textContent = `${below ? '👆' : '👇'} ${this.t(g.tutorialKey, g.tutorialVars)}`;
     bubble.style.left = `${x - bw / 2}px`;
-    bubble.style.top = below ? `${anchorY + r.height + 12}px` : `${anchorY - bh - 12}px`;
+    bubble.style.top = `${Math.max(4, top)}px`;
     // 箭头对准目标中心（气泡被视口钳制时箭头仍指对按钮）
     bubble.style.setProperty('--arrow-x', `${Math.max(16, Math.min(bw - 16, anchorX - (x - bw / 2)))}px`);
   }
