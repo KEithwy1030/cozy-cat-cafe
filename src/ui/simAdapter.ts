@@ -34,7 +34,7 @@ export interface AchDefView {
 }
 export interface StoryView { index: number; titleKey: string; text: Record<string, string> }
 export interface GameView {
-  coins: number; stars: number; perSecond: number; totalEarned: number; clicks: number;
+  coins: number; stars: number; perSecond: number; perSecondCalm: number; totalEarned: number; clicks: number;
   boostLeftSec: number; rushLeftSec: number; pawLeftSec: number; nextEventInSec: number;
   prestigeGain: number; stations: StationView[]; upgrades: UpgradeView[]; achievements: AchDefView[];
   pendingSpecs: SpecChoiceView[]; talentOffer: TalentView[]; talents: TalentView[];
@@ -94,7 +94,7 @@ export class Game {
         cooldown: 0, specPending: false, serveGain: 0,
       }));
       return {
-        coins: st.coins, stars: st.stars, perSecond: stub.perSecond(st),
+        coins: st.coins, stars: st.stars, perSecond: stub.perSecond(st), perSecondCalm: stub.perSecond(st),
         totalEarned: st.totalEarned, clicks: st.clicks,
         boostLeftSec: Math.max(0, (st.boostUntil - Date.now()) / 1000),
         rushLeftSec: Math.max(0, (st.rushUntil - Date.now()) / 1000),
@@ -160,6 +160,7 @@ export class Game {
     return {
       coins: num(s.coins), stars: num(s.stars),
       perSecond: num(api.effectiveAutoCps?.(s)),
+      perSecondCalm: num(api.autoCps?.(s), num(api.effectiveAutoCps?.(s))),
       totalEarned: num(s.allTimeLifetime), clicks: num(s.totalClicks),
       boostLeftSec: Math.max(0, num(s.adBoostUntilSec) - num(s.timeSec)),
       rushLeftSec: Math.max(0, num(s.rushUntilSec) - num(s.timeSec)),

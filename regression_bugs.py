@@ -80,7 +80,13 @@ try:
         btn_txt = page.inner_text('#boost-instant')
         check('P1-3 无SDK文案说分享', 'Share' in btn_txt and 'Ad' not in btn_txt, btn_txt)
         before = coins(page)
-        page.click('#boost-instant'); page.wait_for_timeout(700)
+        # C路分享真闭环: 点boost先出分享卡预览, 预览期不发奖, 点主按钮分享成功才发奖
+        page.click('#boost-instant')
+        page.wait_for_selector('#modal-overlay.on'); page.wait_for_timeout(700)
+        pre_gain = coins(page) - before
+        check('C 预览期不发奖', pre_gain < 500 and page.locator('#modal-img').is_visible(),
+              f'pre_gain={pre_gain:.0f}')
+        page.click('#modal-primary'); page.wait_for_timeout(900)
         gained = coins(page) - before
         cd_txt = page.inner_text('#boost-instant')
         dis = page.get_attribute('#boost-instant', 'aria-disabled')
@@ -92,7 +98,9 @@ try:
         toast = page.inner_text('#toast')
         check('P0-2 冷却中连点不刷钱+toast', coins(page) - mid < gained * 0.2 and 'cooldown' in toast.lower(),
               f'delta={coins(page)-mid:.0f} toast={toast}')
-        page.click('#boost-double'); page.wait_for_timeout(700)
+        page.click('#boost-double')
+        page.wait_for_selector('#modal-overlay.on'); page.wait_for_timeout(400)
+        page.click('#modal-primary'); page.wait_for_timeout(900)
         dbl_txt = page.inner_text('#boost-double')
         check('P0-2 double生效显示', '2×' in dbl_txt and page.get_attribute('#boost-double', 'aria-disabled') == 'true', dbl_txt)
         page.click('#boost-double', force=True)
@@ -129,7 +137,12 @@ try:
         quoted = parse_num(claim_txt.split()[-2] if len(claim_txt.split()) > 1 else claim_txt)
         pre = coins(page)
         check('P1-2 弹窗前未入账', abs(pre - 100) < 60, f'pre={pre} claim={claim_txt}')
-        page.click('#modal-secondary'); page.wait_for_timeout(900)  # 分享翻倍
+        page.click('#modal-secondary')  # 分享翻倍: 离线路不走预览, 直开系统分享(stub成功)
+        # 出分享卡在无头环境慢, 等到账再对账(旧900ms等不到=假失败)
+        page.wait_for_function(
+            "q => { const t=document.querySelector('#coins').textContent.replace(/,/g,'');"
+            " const m=t.match(/([\d.]+)([KMB]?)/); const v=parseFloat(m[1])*({'':1,K:1e3,M:1e6,B:1e9}[m[2]]||1);"
+            " return v > 100 + q * 1.5; }", arg=quoted, timeout=60000)
         total_gain = coins(page) - 100
         check('P1-2 翻倍=总2倍', quoted > 0 and abs(total_gain - quoted * 2) < quoted * 0.25,
               f'quoted={quoted} total_gain={total_gain:.0f}')
@@ -216,7 +229,7 @@ try:
         check('P1-8 可买按钮正常亮度', float(opacity) > 0.9, opacity)
         btn.click(); page.wait_for_selector('#modal-overlay.on', timeout=8000)
         body = page.inner_text('#modal-body')
-        check('P1-8 真影响目标才弹+真数字', '100' in body and '160' in body, body)
+        check('P1-8 真影响目标才弹+真数字', '120' in body and '160' in body and '150' in body, body)  # A路目标=雇猫120
         page.click('#modal-secondary'); page.wait_for_timeout(400)
         # 富裕: 不弹直接买
         seed(page, "st.coins=100000;")

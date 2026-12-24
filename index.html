@@ -154,6 +154,9 @@
     animation:modalIn .35s cubic-bezier(.2,1.4,.4,1)}
   @keyframes modalIn{from{transform:scale(.8) translateY(30px);opacity:0}}
   .modal .m-ico{font-size:54px;line-height:1.1}
+  .modal #modal-img{display:block;width:min(260px,72vw);margin:0 auto 8px;border-radius:16px;
+    border:3px solid var(--brown);box-shadow:0 10px 26px rgba(74,50,32,.35)}
+  .modal{max-height:92dvh;overflow-y:auto}
   .modal h2{margin:6px 0;font-size:23px}
   .modal p{margin:0 0 16px;font-weight:700;color:var(--ink-dim);line-height:1.55;font-size:14.5px;white-space:pre-line;text-align:left}
   .modal p:only-of-type{text-align:center}
@@ -246,6 +249,7 @@
 <div class="overlay" id="modal-overlay">
   <div class="modal">
     <div class="m-ico" id="modal-ico">🐱</div>
+    <img id="modal-img" alt="" style="display:none">
     <h2 id="modal-title"></h2>
     <p id="modal-body"></p>
     <button class="big-btn" id="modal-primary"></button>

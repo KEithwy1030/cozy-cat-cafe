@@ -145,9 +145,10 @@ export const BALANCE = {
 } as const;
 
 export const STATIONS: StationDef[] = [
-  // 首店员 150（非 20x 的 300）：盲测攒 300 段最磨、躺赚 3 分钟太晚；
-  // 150 = 意式 100 后再攒一小段，陌生人约 90 秒内雇到第一只猫。
-  { id: 'milkSaucer', name: 'Milk Saucer', nameKey: 'station.milkSaucer.name', descKey: 'station.milkSaucer.desc', baseCost: 15, baseOutput: 1, managerCost: 150, managerNameKey: 'manager.milkSaucer.name' },
+  // 首店员 120（非 20x 的 300）：盲测首猫 214 秒太晚。目标梯子已改为买首站后
+  // 直指雇猫（不再先绕意式 100），120 + 首单赏金锚雇猫价，慢手陌生人
+  // （0.6 点/秒、无弹窗打断）模拟中位约 65 秒雇到；一次性少 30 币不影响中后期。
+  { id: 'milkSaucer', name: 'Milk Saucer', nameKey: 'station.milkSaucer.name', descKey: 'station.milkSaucer.desc', baseCost: 15, baseOutput: 1, managerCost: 120, managerNameKey: 'manager.milkSaucer.name' },
   { id: 'espresso', name: 'Espresso', nameKey: 'station.espresso.name', descKey: 'station.espresso.desc', baseCost: 100, baseOutput: 5, managerCost: 2000, managerNameKey: 'manager.espresso.name' },
   { id: 'croissantOven', name: 'Croissant Oven', nameKey: 'station.croissantOven.name', descKey: 'station.croissantOven.desc', baseCost: 600, baseOutput: 25, managerCost: 12000, managerNameKey: 'manager.croissantOven.name' },
   { id: 'cakeStand', name: 'Cake Stand', nameKey: 'station.cakeStand.name', descKey: 'station.cakeStand.desc', baseCost: 3600, baseOutput: 120, managerCost: 72000, managerNameKey: 'manager.cakeStand.name' },
@@ -410,11 +411,16 @@ export function nextStationPrice(state: GameState): number | null {
   return next ? next.baseCost : null;
 }
 
-/** 大单赏金：有下一站时锚定其价格 50%–60%（完成差一口气开新站），
- *  平静收入量级只在区间内微调；全开后回落 20 秒平静收入。 */
+/** 大单赏金：锚当前目标价 50%–60%（完成差一口气达成），平静收入量级只在
+ *  区间内微调；全开后回落 20 秒平静收入。还没雇到第一只猫时目标是雇猫价
+ *  （目标梯子直指雇猫），赏金锚雇猫价而非下一站价，完成首单即接近翻盘。 */
 export function bigOrderBounty(state: GameState): number {
   const calm = calmIncomeRate(state) * TENSION.bigOrderBountySec;
-  const next = nextStationPrice(state);
+  const hirePrices = STATIONS
+    .filter((s) => state.stations[s.id].owned > 0 && !state.stations[s.id].manager)
+    .map((s) => s.managerCost);
+  const next = managerCount(state) === 0 && hirePrices.length
+    ? Math.min(...hirePrices) : nextStationPrice(state);
   if (next === null) return Math.max(1, Math.round(calm));
   const lo = next * TENSION.bigOrderBountyNextFrac;
   const hi = next * TENSION.bigOrderBountyNextCapFrac;
@@ -426,7 +432,9 @@ function spawnBigOrder(state: GameState): void {
   x.bigOrderSeq = (x.bigOrderSeq ?? 0) + 1;
   x.bigOrder = {
     seq: x.bigOrderSeq,
-    target: Math.min(TENSION.bigOrderTargetCap,
+    // 首单 12 位：0.6 点/秒的慢手 30 秒内也完得成，首单赏金不落空；
+    // 之后回到 15 + 每店员 3。
+    target: x.bigOrderSeq === 1 ? 12 : Math.min(TENSION.bigOrderTargetCap,
       TENSION.bigOrderBaseTarget + managerCount(state) * TENSION.bigOrderTargetPerManager),
     progress: 0,
     bounty: bigOrderBounty(state),

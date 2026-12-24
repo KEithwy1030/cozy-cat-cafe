@@ -35,5 +35,8 @@ export const ASSET_PATHS = {
 export const CAT_FALLBACK_COLORS = [0xf2a65a, 0x9b8ea6, 0xe8e3d9, 0x6b5b73, 0xd97b6c];
 export const GUEST_BUBBLES = ['☕', '🥐', '🍰', '💛', '✨', '😻', '🍵', '🧁'];
 // 顾客辨识：彩色毛衣 + 帽子 + 挎包（店员是白厨师帽 + 围裙 + 托盘，一眼分开）
-export const GUEST_OUTFITS = [0x4a7ab5, 0xb5524a, 0x5f9e6e, 0xe8a34c, 0x9b5fb5, 0xd97b9b];
-export const GUEST_HATS = [0xe8a34c, 0x4a7ab5, 0xd97b9b, 0xf2d492, 0x5f9e6e, 0xb5524a];
+// 视觉统一(路B): 顾客色板只取场景已有色——陶土红/鼠尾草绿/芥末黄/灰玫瑰/可可棕/奶油,
+// 禁蓝紫冷色块(拼贴感主因)。描边统一深棕 0x5a3a20, 与素材风格圣经一致。
+export const GUEST_OUTFITS = [0xc96f4a, 0x8aa873, 0xdfa94e, 0xd98a94, 0x9a6a4a, 0xb5524a];
+export const GUEST_HATS = [0xdfa94e, 0xb5524a, 0xd98a94, 0xf2d492, 0x8aa873, 0xc96f4a];
+export const OUTLINE = 0x5a3a20; // 全场统一描边色

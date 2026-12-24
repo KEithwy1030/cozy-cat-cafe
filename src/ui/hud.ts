@@ -78,7 +78,7 @@ interface GoalState {
   /** 同样推进目标的备选购买键（如 grow 的雇猫路线），攒钱中不降级。 */
   advanceTargets?: HTMLElement[];
 }
-const GOAL_IDS = ['tap', 'buyFirst', 'grow', 'staff', 'expand', 'prestige', 'done'];
+const GOAL_IDS = ['tap', 'buyFirst', 'staff', 'second', 'expand', 'prestige', 'done'];
 const TUTORIAL_DONE_KEY = 'cozy-cat-cafe:tutorial-done';
 function loadTutorialDone(): string[] {
   try {
@@ -132,6 +132,7 @@ export class Hud {
   private storyChain: Promise<unknown> = Promise.resolve();
   private modalIsStory = false;
   private modalDismiss: 'primary' | 'secondary' = 'secondary';
+  private modalOnSecondary: (() => void) | null = null;
   private cancelChoices: (() => void) | null = null;
   // 教学气泡淡出计时（同一阶段停留过久自动变淡，不常驻抢画面）
   private bubbleKey = '';
@@ -152,7 +153,10 @@ export class Hud {
     $('boost-double').addEventListener('click', boostClick('double'));
     $('boost-instant').addEventListener('click', boostClick('instant'));
     $('modal-primary').addEventListener('click', () => this.closeModal(true));
-    $('modal-secondary').addEventListener('click', () => this.closeModal(false));
+    $('modal-secondary').addEventListener('click', () => {
+      this.modalOnSecondary?.();
+      this.closeModal(false);
+    });
     const markInput = () => { this.lastInputAt = performance.now(); };
     window.addEventListener('pointerdown', markInput, true);
     window.addEventListener('keydown', markInput, true);
@@ -734,10 +738,10 @@ export class Hud {
   }
 
   // ---------- 目标梯子 + 教学气泡 ----------
-  // 梯子 6 级（建议制）：点柜台 → 买第一站 → 扩店或雇猫（任一）→ 雇猫或扩到
-  // 4 种/20 级（任一）→ 扩到 4 种或雇第二只猫 → 声望。目标只给推荐下一步，
-  // 替代路线（先买意式 100 而不是攒 300 雇猫）同样算推进，进度不倒退、
-  // 不和价格表打架。全部数字实时读 GameView，完成自动庆祝并顶上下一级。
+  // 梯子 6 级：点顾客 → 买第一站 → 雇第一只猫（首翻盘，单一目标不给二选一
+  // 犹豫）→ 开第二个站点 → 扩到 4 种或雇第二只猫 → 声望。旧梯子第 3 级
+  // 「开意式或雇猫」让陌生人先绕 100 币意式、首猫拖到 214 秒；直指雇猫后
+  // 慢手模拟约 65 秒翻盘。全部数字实时读 GameView，完成庆祝并顶上下一级。
   private buildGoalBar(): void {
     if (document.getElementById('goal-bar')) return;
     const style = document.createElement('style');
@@ -853,47 +857,38 @@ export class Hud {
         purchaseTarget: this.stationEls.get(first.id)?.buy ?? null,
       };
     }
-    // 3 扩店或雇猫，任一过关：推荐最便宜的一条（意式 100 < 雇猫 300 时先推意式）
+    // 3 雇第一只猫（首翻盘）：单一目标，攒钱进度直指雇猫价。
+    // 玩家若先自作主张开了第二站也不罚：目标仍是雇猫，进度照常涨。
     const managers = v.stations.filter((s) => s.manager).length;
-    const totalUnits = v.stations.reduce((n, s) => n + s.level, 0);
     const hireCand = owned.filter((s) => !s.manager)
       .sort((a, b) => a.managerCost - b.managerCost)[0];
-    if (managers < 1 && owned.length < 2 && nextNew && hireCand) {
-      const cheapest = Math.min(nextNew.cost, hireCand.managerCost);
-      const g = coinsGoal(cheapest);
-      const glowBuy = nextNew.cost <= hireCand.managerCost;
-      return {
-        index: 2, id: 'grow',
-        title: t('goal.grow.title', {
-          station: t(`station.${nextNew.id}.name`), cost: fmt(nextNew.cost),
-          hireCost: fmt(hireCand.managerCost),
-        }),
-        reward: g.ready ? t('goal.ready') : t('goal.grow.reward'),
-        ...g, tutorialKey: g.ready ? (glowBuy ? 'tutorial.buy' : 'tutorial.hire') : 'tutorial.earn',
-        tutorialVars: { cur: fmt(Math.min(v.coins, cheapest)), target: fmtCeil(cheapest) },
-        target: shopTarget(
-          glowBuy ? this.stationEls.get(nextNew.id)?.buy : this.stationEls.get(hireCand.id)?.hire,
-          g.ready),
-        purchaseTarget: (glowBuy
-          ? this.stationEls.get(nextNew.id)?.buy : this.stationEls.get(hireCand.id)?.hire) ?? null,
-        // 两条路都推进目标：备选键攒钱中不降级（但只有最便宜那条 ready 时发光）
-        advanceTargets: [this.stationEls.get(nextNew.id)?.buy,
-          this.stationEls.get(hireCand.id)?.hire].filter((el): el is HTMLButtonElement => Boolean(el)),
-      };
-    }
-    // 4 雇第一只猫（翻盘点）；扩到 4 种或堆到 20 级同样过关，进度取三者最高
-    if (managers < 1 && owned.length < 4 && totalUnits < 20 && hireCand) {
+    if (managers < 1 && hireCand) {
       const g = coinsGoal(hireCand.managerCost);
       return {
-        index: 3, id: 'staff',
+        index: 2, id: 'staff',
         title: t('goal.hire.title', { cost: fmt(hireCand.managerCost) }),
-        reward: g.ready ? t('goal.ready') : t('goal.staff.reward'),
-        frac: Math.max(g.frac, owned.length / 4, totalUnits / 20),
-        progress: g.progress, ready: g.ready,
+        reward: g.ready ? t('goal.ready') : t('goal.hire.reward'),
+        ...g,
         tutorialKey: g.ready ? 'tutorial.hire' : 'tutorial.earn',
         tutorialVars: { cur: fmt(Math.min(v.coins, hireCand.managerCost)), target: fmtCeil(hireCand.managerCost) },
         target: shopTarget(this.stationEls.get(hireCand.id)?.hire, g.ready),
         purchaseTarget: this.stationEls.get(hireCand.id)?.hire ?? null,
+      };
+    }
+    // 4 开第二个站点（雇猫后的下一步：猫在赚钱，你去开新站）
+    if (owned.length < 2 && nextNew) {
+      const g = coinsGoal(nextNew.cost);
+      return {
+        index: 3, id: 'second',
+        title: t('goal.second.title', {
+          station: t(`station.${nextNew.id}.name`), cost: fmt(nextNew.cost),
+        }),
+        reward: g.ready ? t('goal.ready') : t('goal.second.reward'),
+        ...g,
+        tutorialKey: g.ready ? 'tutorial.buy' : 'tutorial.earn',
+        tutorialVars: { cur: fmt(Math.min(v.coins, nextNew.cost)), target: fmtCeil(nextNew.cost) },
+        target: shopTarget(this.stationEls.get(nextNew.id)?.buy, g.ready),
+        purchaseTarget: this.stationEls.get(nextNew.id)?.buy ?? null,
       };
     }
     // 5 扩到 4 种站点；雇到第二只猫同样过关
@@ -1052,6 +1047,49 @@ export class Hud {
   }
 
   // ---------- 反馈 ----------
+  /** 雇猫翻盘演出：全屏非阻塞横幅 + 自动收入从旧值跳到新值（数字滚动），
+   *  速率药丸同步 bump。首雇文案更重；2.6 秒自动退场，不挡点按。 */
+  hireCelebration(beforeRate: number, afterRate: number, first: boolean): void {
+    document.getElementById('hire-celebrate')?.remove();
+    if (!document.getElementById('hire-celebrate-style')) {
+      const style = document.createElement('style');
+      style.id = 'hire-celebrate-style';
+      style.textContent = `
+        #hire-celebrate{position:fixed;inset:0;z-index:90;display:flex;flex-direction:column;
+          align-items:center;justify-content:flex-start;padding-top:16vh;gap:6px;pointer-events:none;text-align:center;
+          background:radial-gradient(ellipse at center,rgba(255,233,168,.88),rgba(255,233,168,0) 68%);
+          animation:hireIn .35s ease}
+        #hire-celebrate.out{opacity:0;transition:opacity .45s}
+        @keyframes hireIn{from{transform:scale(.92);opacity:0}}
+        #hire-celebrate .hc-cat{font-size:64px;animation:hireBounce .6s ease infinite alternate}
+        @keyframes hireBounce{to{transform:translateY(-12px) rotate(-4deg)}}
+        #hire-celebrate .hc-title{font-size:28px;font-weight:900;color:#5a3a20;background:rgba(255,248,238,.95);border:3px solid #f5c542;border-radius:999px;padding:8px 20px;box-shadow:0 10px 28px rgba(74,50,32,.35)}
+        #hire-celebrate .hc-rate{font-size:22px;font-weight:900;color:#2e7d32;background:rgba(255,248,238,.92);border-radius:999px;padding:4px 16px;
+          font-variant-numeric:tabular-nums}
+        #hire-celebrate .hc-sub{font-size:15px;font-weight:800;color:#5a3a20;background:rgba(255,248,238,.85);border-radius:999px;padding:3px 14px}`;
+      document.head.append(style);
+    }
+    const el = document.createElement('div');
+    el.id = 'hire-celebrate';
+    el.innerHTML = `<div class="hc-cat">🐱</div>
+      <div class="hc-title"></div><div class="hc-rate"></div><div class="hc-sub"></div>`;
+    el.querySelector('.hc-title')!.textContent =
+      this.t(first ? 'hire.celebrate.first' : 'hire.celebrate.title');
+    el.querySelector('.hc-sub')!.textContent = this.t('hire.celebrate.sub');
+    document.body.append(el);
+    const rateEl = el.querySelector('.hc-rate')!;
+    const t0 = performance.now();
+    const step = () => {
+      const k = Math.min(1, (performance.now() - t0) / 1100);
+      const cur = beforeRate + (afterRate - beforeRate) * (1 - Math.pow(1 - k, 3));
+      rateEl.textContent = this.t('hire.celebrate.rate', { n: fmtRate(cur) });
+      if (k < 1 && el.isConnected) requestAnimationFrame(step);
+    };
+    step();
+    const pill = document.getElementById('rate-pill');
+    if (pill) { pill.classList.remove('bump'); void pill.offsetWidth; pill.classList.add('bump'); }
+    setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 480); }, 2600);
+  }
   floater(x: number, y: number, text: string, big = false): void {
     if (/\+0(?![\d.])/.test(text)) return; // +0 飘字消灭
     const stage = $('stage');
@@ -1129,6 +1167,10 @@ export class Hud {
     icon: string; title: string; body: string; primary: string; secondary?: string;
     /** 点遮罩/Esc 的结果: 默认 secondary(取消); 离线领取用 primary(收下不丢钱)。 */
     dismiss?: 'primary' | 'secondary';
+    /** 可选预览图 data URL（分享卡预览用）；不传则隐藏。 */
+    image?: string;
+    /** 只在玩家真点了次按钮时回调（点遮罩/Esc 取消不触发；分享卡下载用）。 */
+    onSecondary?: () => void;
   }): Promise<boolean> {
     // 故事弹窗（📖）不打断连点：买首站后先排队，等玩家下一次停手
     // （2.5 秒无操作）或目标推进后短暂停顿（1.2 秒）再弹；二选一优先，
@@ -1161,13 +1203,20 @@ export class Hud {
   private openModal(
     opts: {
       icon: string; title: string; body: string; primary: string; secondary?: string;
-      dismiss?: 'primary' | 'secondary';
+      dismiss?: 'primary' | 'secondary'; image?: string; onSecondary?: () => void;
     },
     isStory: boolean,
   ): Promise<boolean> {
     this.modalIsStory = isStory;
     this.modalDismiss = opts.dismiss ?? 'secondary';
+    this.modalOnSecondary = opts.onSecondary ?? null;
     $('modal-ico').textContent = opts.icon;
+    $('modal-ico').style.display = opts.image ? 'none' : '';
+    const img = document.getElementById('modal-img') as HTMLImageElement | null;
+    if (img) {
+      if (opts.image) { img.src = opts.image; img.style.display = ''; }
+      else { img.removeAttribute('src'); img.style.display = 'none'; }
+    }
     $('modal-title').textContent = opts.title;
     $('modal-body').textContent = opts.body;
     $('modal-primary').textContent = opts.primary;
@@ -1247,6 +1296,7 @@ export class Hud {
   private closeModal(primary: boolean): void {
     $('modal-overlay').classList.remove('on');
     this.modalIsStory = false;
+    this.modalOnSecondary = null;
     this.modalResolve?.(primary);
     this.modalResolve = null;
   }

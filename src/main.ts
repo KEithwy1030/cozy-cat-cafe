@@ -5,7 +5,10 @@
 import Phaser from 'phaser';
 import { CafeScene } from './scenes/CafeScene';
 import { fx } from './scenes/bridge';
-import { adsAvailable, showRewarded } from './ui/ads';
+import {
+  adsAvailable, showRewarded, GAME_URL, type BoostKind, type RewardOutcome, type ShareHooks,
+} from './ui/ads';
+import { downloadShareCard, renderShareCard, type CafeShareData } from './ui/sharecard';
 import { Hud, fmt, fmtTime, type AchView } from './ui/hud';
 import * as i18nFallback from './ui/i18nFallback';
 import { Game, initSim, usingRealSim } from './ui/simAdapter';
@@ -158,6 +161,79 @@ async function boot(): Promise<void> {
     instantCdSec: Math.max(0, (meta.boostReadyAt.instant - Date.now()) / 1000),
     doubleCdSec: Math.max(0, (meta.boostReadyAt.double - Date.now()) / 1000),
   });
+
+  // ---------- 分享真闭环（ads.ts 判定，sharecard.ts 出卡，这里只接弹窗） ----------
+  const shareSnapshot = (): CafeShareData => {
+    const v = game.view();
+    return {
+      lang: meta.lang,
+      perSecond: v.perSecond,
+      perSecondText: fmt(v.perSecond),
+      totalEarnedText: fmt(v.totalEarned),
+      stations: v.stations.reduce((n, s) => n + s.level, 0),
+      managers: v.stations.filter((s) => s.manager).length,
+      stars: v.stars,
+    };
+  };
+  const shareHooks: ShareHooks = {
+    // 剪贴板兜底前明确告知：复制后粘贴分享才算、每日上限/冷却/今日剩余。
+    confirmClipboard: (info) => hud.modal({
+      icon: '📋', title: t('share.clipboardTitle'),
+      body: t('share.clipboardDesc', {
+        cap: info.dailyCap, min: info.cooldownMin, remaining: info.remainingToday,
+      }),
+      primary: t('share.clipboardConfirm'), secondary: t('common.cancel'),
+    }),
+    manualCopy: (text) => hud.modal({
+      icon: '✍️', title: t('share.manualTitle'),
+      body: t('share.manualDesc', { text }),
+      primary: t('share.manualDone'), secondary: t('common.cancel'),
+    }),
+  };
+  /** 无广告环境：预渲染分享卡 → (boost 时先预览，次按钮独立下载不发奖) →
+   *  真分享/确认复制才发奖。返回 'downloaded' 表示只下了卡、未进发奖流程。 */
+  const rewardedShare = async (
+    kind: BoostKind, withPreview: boolean,
+  ): Promise<RewardOutcome | 'downloaded'> => {
+    const text = t('share.text', { n: fmt(game.view().perSecond) });
+    if (adsAvailable()) return showRewarded(kind, text);
+    const data = shareSnapshot();
+    let cardFile: File | null = null;
+    let previewUrl = '';
+    try {
+      const canvas = await renderShareCard(data, GAME_URL);
+      // 预览图降采样（原图只进分享文件），免得弹窗塞 2MB data URL
+      const thumb = document.createElement('canvas');
+      thumb.width = 540; thumb.height = 675;
+      thumb.getContext('2d')!.drawImage(canvas, 0, 0, thumb.width, thumb.height);
+      previewUrl = thumb.toDataURL('image/jpeg', 0.85);
+      const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/png'));
+      if (blob) cardFile = new File([blob], 'cozy-cat-cafe-card.png', { type: 'image/png' });
+    } catch { /* 出卡失败退纯文字分享，不挡发奖判定 */ }
+    if (withPreview && previewUrl) {
+      let downloadOnly = false;
+      const go = await hud.modal({
+        icon: '🐱', title: t('share.previewTitle'), body: t('share.previewDesc'),
+        primary: t('share.previewAction'), secondary: t('share.downloadCard'),
+        image: previewUrl, onSecondary: () => { downloadOnly = true; },
+      });
+      if (!go) {
+        if (downloadOnly) {
+          track('share_card_download', { kind });
+          if (await downloadShareCard(data, GAME_URL)) hud.toast(t('share.cardDownloaded'));
+          return 'downloaded';
+        }
+        return 'cancelled';
+      }
+    }
+    const outcome = await showRewarded(kind, text, { cardFile, hooks: shareHooks });
+    track('share_outcome', { kind, outcome });
+    return outcome;
+  };
+  const shareFailToast = (outcome: RewardOutcome): void => {
+    hud.toast(outcome === 'capped' ? t('share.capped')
+      : outcome === 'failed' ? t('share.failed') : t('boost.cancelled'), true);
+  };
   const showStory = (index: number) => {
     const ch = game.storyChapters()[index];
     if (!ch || index <= meta.storyShown) return;
@@ -223,6 +299,10 @@ async function boot(): Promise<void> {
           continue;
         }
         const pending = v.pendingSpecs[0];
+        // 首局时序：早期路线二选一等雇到第一只猫再弹——首分钟只做一件事
+        // （点顾客攒雇猫钱），不被弹窗打断连点/大单倒计时。
+        if (pending?.kind === 'path'
+          && !v.stations.some((s) => s.manager)) break;
         if (pending) {
           const stationName = t(`station.${pending.stationId}.name`);
           const pick = await hud.showChoices({
@@ -257,17 +337,29 @@ async function boot(): Promise<void> {
         sfx('buy'); track('station_buy', { id });
         hud.popStation(id);
         fx.emit({ type: 'buy', stationId: id });
-        if (meta.storyShown < 0) showStory(0); // 首局先让玩家点按赚钱，买下第一站再讲故事
+        // 故事延到雇第一只猫后讲：首分钟不弹任何弹窗，只点顾客攒雇猫钱
         syncScene(); renderPages();
         void processChoices();
       } else { sfx('error'); hud.toast(t('toast.cantAfford')); }
     },
     onHire: (id) => {
+      const before = game.view();
+      const beforeRate = before.perSecondCalm; // 演出报常态速率, 不含派对×3(否则派对一结束数字对不上顶栏)
+      const first = !before.stations.some((s) => s.manager);
       if (game.buyManager(id as StationId)) {
-        sfx('hire'); track('hire', { id });
-        hud.toast(t('toast.hired'));
+        sfx('hire'); track('hire', { id, first });
+        hud.render(game.view(), boostState());
+        // 翻盘演出：全屏提示 + 自动收入数字从旧值跳到新值
+        hud.hireCelebration(beforeRate, game.view().perSecondCalm, first);
         fx.emit({ type: 'hire', stationId: id });
-        syncScene(); renderPages();
+        syncScene(); renderPages(); persist();
+        if (first) {
+          // 演出退场后再讲故事、再弹路线二选一，逐个来不叠弹窗
+          setTimeout(() => {
+            if (meta.storyShown < 0) showStory(0);
+            void processChoices();
+          }, 2800);
+        }
       } else { sfx('error'); hud.toast(t('toast.cantAfford')); }
     },
     onServe: (id) => {
@@ -337,15 +429,21 @@ async function boot(): Promise<void> {
         return;
       }
       track('ad_offer', { kind });
-      const outcome = await showRewarded(kind, t('share.text', { n: fmt(game.view().perSecond) }));
-      if (outcome === 'cancelled' || outcome === 'failed') { hud.toast(t('boost.cancelled')); return; }
-      // 分享/广告完成才进冷却; 冷却写进存档, 刷新/双开都不能连点刷
+      const outcome = await rewardedShare(kind, true);
+      if (outcome === 'downloaded') return; // 只下卡不发奖，也不进冷却
+      if (outcome === 'cancelled' || outcome === 'failed' || outcome === 'capped') {
+        shareFailToast(outcome);
+        return;
+      }
+      // 真分享/确认复制/广告完成才进冷却; 冷却写进存档, 刷新/双开都不能连点刷
       meta.boostReadyAt[kind] = Date.now() + BOOST_COOLDOWN_MS[kind];
       const gain = game.boost(kind);
       sfx('coin'); track('boost', { kind, outcome });
+      if (outcome === 'copied' || outcome === 'manual') hud.toast(t('boost.copied'));
       hud.toast(gain > 0 ? `+${fmt(gain)} 🪙`
         : outcome === 'ad' ? t('boost.active', { n: fmtTime(4 * 3600) })
-        : outcome === 'copied' ? t('boost.copied') : t('boost.shared'));
+        : outcome === 'copied' || outcome === 'manual' ? t('boost.active', { n: fmtTime(4 * 3600) })
+        : t('boost.shared'));
       hud.render(game.view(), boostState());
       persist();
     },
@@ -432,12 +530,17 @@ async function boot(): Promise<void> {
     const rect = stage.getBoundingClientRect();
     const x = e.clientX - rect.left, y = e.clientY - rect.top;
     const gain = game.click();
-    sfx('tap');
     if (!meta.firstTap) { meta.firstTap = true; track('first_tap'); }
-    if (game.lastClickCombo) { sfx('milestone'); hud.floater(x, y, `🔥 +${fmt(gain)}`, true); }
-    else if (game.lastClickCrit) { sfx('milestone'); hud.floater(x, y, `💥 +${fmt(gain)}`, true); }
-    else hud.floater(x, y, `+${fmt(gain)}`, gain >= 100);
-    hud.flyCoin(e.clientX, e.clientY);
+    // 点错（没点中排队顾客）零收益也零假反馈：不飞币、不响金币声，
+    // 只留场景的爪印+箭头指回顾客。点对才有分级强反馈。
+    if (gain > 0) {
+      sfx('tap');
+      if (game.lastClickCombo) { sfx('milestone'); hud.floater(x, y, `🔥 +${fmt(gain)}`, true); }
+      else if (game.lastClickCrit) { sfx('milestone'); hud.floater(x, y, `💥 +${fmt(gain)}`, true); }
+      else if (gain >= 5) hud.floater(x, y, `💛 +${fmt(gain)}`, true);
+      else hud.floater(x, y, `+${fmt(gain)}`);
+      hud.flyCoin(e.clientX, e.clientY);
+    }
     fx.emit({ type: 'tap', x: x / rect.width, y: y / rect.height });
     hud.render(game.view(), boostState());
   });
@@ -521,13 +624,16 @@ async function boot(): Promise<void> {
         const gained = game.grantCoins(quote.coins);
         hud.toast(`+${fmt(gained)} 🪙`);
       } else {
-        const outcome = await showRewarded('instant',
-          t('share.text', { n: fmt(game.view().perSecond) }));
-        if (outcome !== 'cancelled' && outcome !== 'failed') {
+        const outcome = await rewardedShare('instant', false);
+        if (outcome !== 'cancelled' && outcome !== 'failed' && outcome !== 'capped'
+          && outcome !== 'downloaded') {
           // 翻倍 = 再给等额一份, 总 2 倍 (不是基础+2小时全额的约3倍)
           const gained = game.grantCoins(quote.coins * 2);
+          if (outcome === 'copied' || outcome === 'manual') hud.toast(t('boost.copied'));
           hud.toast(t('offline.doubleDone', { n: fmt(gained) }));
         } else {
+          // 分享没成只发基础离线收益，并明确说清为什么没翻倍
+          if (outcome !== 'downloaded') shareFailToast(outcome);
           const gained = game.grantCoins(quote.coins);
           hud.toast(`+${fmt(gained)} 🪙`);
         }

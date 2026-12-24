@@ -4,7 +4,7 @@
 // 主流程随后 click() 消费判定；场景再收到 tap 事件做演出。素材缺失走占位纹理。
 import Phaser from 'phaser';
 import {
-  ASSET_PATHS, CAT_FALLBACK_COLORS, GUEST_BUBBLES, GUEST_HATS, GUEST_OUTFITS,
+  ASSET_PATHS, CAT_FALLBACK_COLORS, GUEST_BUBBLES, GUEST_HATS, GUEST_OUTFITS, OUTLINE,
   STATION_IDS, STATION_VISUAL, type StationId,
 } from '../assets';
 import { TAP_RULES, getTensionBoard, setTapVerdict, setTensionPaused } from '../sim/economy';
@@ -16,7 +16,7 @@ const W = 960, H = 720;
 const SLOTS = [
   { x: 740, y: 604 }, { x: 606, y: 616 }, { x: 472, y: 628 }, { x: 338, y: 640 }, { x: 204, y: 652 },
 ];
-const GUEST_TINTS = [0xffffff, 0xf6d8c3, 0xd8e6f6, 0xe6d8f6, 0xd8f6e0, 0xf6e3b4];
+const GUEST_TINTS = [0xffffff, 0xf8e7cf, 0xf6dcc4, 0xf3e6d4, 0xfaecd8, 0xf6e3b4]; // 只暖染, 不冷染
 const COIN_TARGET = { x: 300, y: 34 }; // 飞向顶部计数器方向
 // combo 放画面中央偏上：左上是 DOM 广告按钮（z-index 永远压 canvas），放那必被遮一半
 const COMBO_Y = 166;
@@ -89,6 +89,8 @@ export class CafeScene extends Phaser.Scene {
   private confettiEmitter!: Phaser.GameObjects.Particles.ParticleEmitter;
   private coinRainEmitter!: Phaser.GameObjects.Particles.ParticleEmitter;
   private danceTweens: Phaser.Tweens.Tween[] = [];
+  private partyDecor: Phaser.GameObjects.Container | null = null; // 派对彩旗+边框光(替代全屏罩)
+  private floaterObserver: MutationObserver | null = null;
   private vip: {
     seq: number; c: Phaser.GameObjects.Container; img: Phaser.GameObjects.Image;
     label: Phaser.GameObjects.Text; timer: Phaser.GameObjects.Text;
@@ -119,8 +121,10 @@ export class CafeScene extends Phaser.Scene {
     } else {
       this.add.image(W / 2, H / 2, 'bg-fallback');
     }
-    this.rushOverlay = this.add.rectangle(W / 2, H / 2, W, H, 0xffb347, 0).setDepth(40);
-    this.miniRushOverlay = this.add.rectangle(W / 2, H / 2, W, H, 0xff8c42, 0).setDepth(41);
+    this.rushOverlay = this.add.rectangle(W / 2, H / 2, W, H, 0xd97b3f, 0).setDepth(40);
+    this.miniRushOverlay = this.add.rectangle(W / 2, H / 2, W, H, 0xd97b3f, 0).setDepth(41);
+    // 统一调色层: 暖暗角把背景/猫/顾客/摊位压进同一光线(治拼贴), 中心透明不糊画面
+    this.add.image(W / 2, H / 2, 'vignette').setDepth(36);
 
     // 环境浮尘（低频，粒子预算内）
     this.add.particles(0, 0, 'spark', {
@@ -133,7 +137,7 @@ export class CafeScene extends Phaser.Scene {
       ? 'icon-coin' : 'coin-fallback';
     this.coinEmitter = this.add.particles(0, 0, coinKey, {
       lifespan: { min: 420, max: 780 }, speed: { min: 90, max: 240 },
-      gravityY: 420, scale: { start: 0.5, end: 0.18 }, emitting: false,
+      gravityY: 420, scale: { start: 0.34, end: 0.14 }, emitting: false,
     }).setDepth(52);
     this.sparkEmitter = this.add.particles(0, 0, 'spark', {
       lifespan: { min: 500, max: 1000 }, speed: { min: 24, max: 80 },
@@ -159,20 +163,21 @@ export class CafeScene extends Phaser.Scene {
 
     // 派对药丸单源：接管 DOM #event-timer 渲染（见 installPartyPill）
     this.installPartyPill();
+    this.installFloaterTiers();
     // 彩带雨 + 金币雨（派对/大单完成时开，截图密度拉满）
-    const confettiColors = [0xf2a7bb, 0xffd75d, 0x8fd0a8, 0x8ab6e6, 0xd8a7e6, 0xff9d6b];
+    const confettiColors = [0xd98a94, 0xf5c542, 0x8aa873, 0xc96f4a, 0xdfa94e, 0xfff3d6]; // 暖色板
     this.confettiEmitter = this.add.particles(0, 0, 'confetti', {
       x: { min: 0, max: W }, y: -16, lifespan: { min: 2400, max: 3800 },
       speedY: { min: 120, max: 250 }, speedX: { min: -70, max: 70 },
-      rotate: { min: 0, max: 360 }, scale: { min: 0.7, max: 1.15 },
-      frequency: 34, quantity: 3, emitting: false,
+      rotate: { min: 0, max: 360 }, scale: { min: 0.55, max: 0.95 },
+      frequency: 52, quantity: 2, emitting: false,
       tint: { onEmit: () => Phaser.Utils.Array.GetRandom(confettiColors) },
     }).setDepth(58);
     this.coinRainEmitter = this.add.particles(0, 0, coinKey, {
       x: { min: 0, max: W }, y: -24, lifespan: { min: 1400, max: 2100 },
       speedY: { min: 250, max: 430 }, speedX: { min: -30, max: 30 },
-      rotate: { min: 0, max: 360 }, scale: { start: 0.34, end: 0.24 },
-      frequency: 58, quantity: 2, emitting: false,
+      rotate: { min: 0, max: 360 }, scale: { start: 0.26, end: 0.19 },
+      frequency: 115, quantity: 1, emitting: false,
     }).setDepth(57);
     this.time.addEvent({ delay: 120, loop: true, callback: () => this.pollTension() });
     this.pollTension();
@@ -213,6 +218,7 @@ export class CafeScene extends Phaser.Scene {
       document.removeEventListener('pointerdown', this.onPointerDown, true);
       this.pillObserver?.disconnect();
       this.flyObserver?.disconnect();
+      this.floaterObserver?.disconnect();
       setTensionPaused(false); // 场景退场不许把停表开关留在 true
     });
     fx.emit({ type: 'sync', owned: [], managers: [] });
@@ -262,13 +268,14 @@ export class CafeScene extends Phaser.Scene {
     const ring = this.add.graphics();
     const img = this.add.image(0, -84, this.catKey(`cat-manager-${(n % 4) + 1}`, n));
     this.fitHeight(img, golden ? 182 : 168);
-    img.setTint(golden ? 0xffd75d : GUEST_TINTS[n % GUEST_TINTS.length]);
+    img.setTint(golden ? 0xffe2a0 : GUEST_TINTS[n % GUEST_TINTS.length]); // 金染留明暗, 不糊成金块
     // 顾客装扮盖住素材自带的围裙：彩色毛衣 + 帽子 + 挎包，和店员一眼分开
     const gear = this.customerGear(n, golden);
     const bubble = this.add.container(72, -210);
     const bg = this.add.graphics();
-    bg.fillStyle(0xffffff, 0.95); bg.fillRoundedRect(-27, -25, 54, 46, 15);
-    bg.fillTriangle(-6, 20, 8, 20, 0, 34);
+    bg.fillStyle(0xfff8ee, 0.97); bg.fillRoundedRect(-27, -25, 54, 46, 15);
+    bg.lineStyle(3, OUTLINE, 0.45); bg.strokeRoundedRect(-27, -25, 54, 46, 15);
+    bg.fillStyle(0xfff8ee, 0.97); bg.fillTriangle(-6, 20, 8, 20, 0, 34);
     const bubbleTxt = this.add.text(0, -3, golden ? '👑' : Phaser.Utils.Array.GetRandom(GUEST_BUBBLES),
       { fontSize: '27px' }).setOrigin(0.5);
     bubble.add([bg, bubbleTxt]);
@@ -323,7 +330,7 @@ export class CafeScene extends Phaser.Scene {
     this.queue.forEach((g, i) => {
       g.ring.clear();
       if (i === 0 || g.golden) {
-        g.ring.lineStyle(5, g.golden ? 0xf5c542 : 0xffffff, 0.95);
+        g.ring.lineStyle(5, g.golden ? 0xf5c542 : 0xffe9a8, 0.95);
         g.ring.strokeEllipse(0, 2, 104, 26);
         this.tweens.killTweensOf(g.ring);
         this.tweens.add({ targets: g.ring, alpha: 0.35, scale: 1.14, duration: 480, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
@@ -343,9 +350,22 @@ export class CafeScene extends Phaser.Scene {
     if (this.served === 1) this.tweens.add({ targets: this.hint, alpha: 0, duration: 300 });
     const { x, y } = g.c;
     g.bubbleTxt.setText('💛');
-    this.coinEmitter.explode(g.golden ? 16 : 6, x, y - 96);
-    this.flyCoins(x, y - 96, g.golden ? 7 : 3);
-    if (g.golden) this.floater(x, y - 205, '✨ ×10 ✨', 46, '#ffd75d');
+    // 点按反馈三级：普通(小爱心+少量币) / combo≥12(橙字+冲击圈) / 金色·fever≥25(大字+金圈+币雨)
+    const tier = g.golden || this.chain >= 25 ? 2 : this.chain >= 12 ? 1 : 0;
+    this.coinEmitter.explode([5, 9, 15][tier], x, y - 96);
+    this.sparkEmitter.explode([3, 7, 13][tier], x, y - 110);
+    this.flyCoins(x, y - 96, [3, 5, 8][tier]);
+    if (tier === 0) {
+      this.floater(x + 34, y - 168, '💛', 23, '#d98a94');
+      this.shockwave(x, y - 84, 0xffe9a8, 46, 2.5);
+    } else if (tier === 1) {
+      this.floater(x, y - 196, `🔥 ${Math.floor(this.chain)}`, 33, '#ff9d4d');
+      this.shockwave(x, y - 84, 0xff9d4d, 74, 4);
+    } else {
+      this.floater(x, y - 208, g.golden ? '✨ ×10 ✨' : `🔥 ${Math.floor(this.chain)} 🔥`, 47, '#ffd75d');
+      this.shockwave(x, y - 84, 0xf5c542, 108, 6);
+      this.time.delayedCall(110, () => this.shockwave(x, y - 84, 0xffe9a8, 82, 4));
+    }
     this.ownerWave();
     this.staffDash(x);
     // 满意离开：开心跳一下，走向右侧出口
@@ -359,6 +379,47 @@ export class CafeScene extends Phaser.Scene {
     // 补位：Rush 中更快
     const refill = this.partyOn ? 40 : this.time.now < this.miniRushUntil ? 60 : 130;
     this.time.delayedCall(refill, () => this.spawnGuest());
+  }
+
+  /** 点按冲击圈：椭圆描边扩散淡出，分级大小/颜色在 serveGuest 定。 */
+  private shockwave(x: number, y: number, color: number, r: number, width: number): void {
+    const ring = this.add.graphics().setDepth(54).setPosition(x, y);
+    ring.lineStyle(width, color, 0.95);
+    ring.strokeEllipse(0, 0, r * 2, r * 1.15);
+    ring.setScale(0.35);
+    this.tweens.add({
+      targets: ring, scale: 1.25, alpha: 0, duration: 380, ease: 'Quad.easeOut',
+      onComplete: () => ring.destroy(),
+    });
+  }
+
+  /** DOM 飘字分级（只改视觉不碰结算）：按文案认普通/暴击/combo，
+   *  注入分级样式 + 观察新飘字套 class。普通小奶油字、暴击大红橙弹跳、combo 橙字。 */
+  private installFloaterTiers(): void {
+    if (!document.getElementById('floater-tiers-css')) {
+      const style = document.createElement('style');
+      style.id = 'floater-tiers-css';
+      style.textContent = `
+        .floater.ft-normal{font-size:22px!important;color:#b97d10}
+        .floater.ft-combo{font-size:36px!important;color:#e06a1a;
+          text-shadow:0 2px 0 #fff3d6,0 0 16px rgba(255,140,50,.85)}
+        .floater.ft-crit{font-size:46px!important;color:#d93b2b;
+          text-shadow:0 3px 0 #fff3d6,0 0 22px rgba(245,197,66,.95);
+          animation:ftCrit .95s ease-out forwards}
+        @keyframes ftCrit{0%{transform:translate(-50%,-50%) scale(.4) rotate(-6deg)}
+          25%{transform:translate(-50%,-85%) scale(1.25) rotate(3deg)}
+          100%{transform:translate(-50%,-210%) scale(1.1);opacity:0}}`;
+      document.head.append(style);
+    }
+    this.floaterObserver = new MutationObserver((muts) => {
+      for (const m of muts) m.addedNodes.forEach((node) => {
+        if (!(node instanceof HTMLElement) || !node.classList.contains('floater')) return;
+        const text = node.textContent ?? '';
+        node.classList.add(text.includes('💥') ? 'ft-crit'
+          : text.includes('🔥') ? 'ft-combo' : 'ft-normal');
+      });
+    });
+    this.floaterObserver.observe(document.body, { childList: true, subtree: true });
   }
 
   private missFeedback(x: number, y: number): void {
@@ -378,62 +439,90 @@ export class CafeScene extends Phaser.Scene {
     }
   }
 
-  /** 顾客装扮（以 168 高顾客为坐标系，脚底为原点）：毛衣盖围裙 + 帽子 + 挎包。 */
+  /** 顾客装扮（168 高坐标系，脚底原点）：贴体毛衣盖围裙 + 小帽 + 挎包。
+   *  视觉统一：暖色板 + 深棕描边 + 侧面阴影，与手绘素材同一画法，不再是扁平色块拼贴。 */
   private customerGear(n: number, golden = false): Phaser.GameObjects.Container {
     const g = this.add.graphics();
-    const outfit = golden ? 0xf5c542 : GUEST_OUTFITS[n % GUEST_OUTFITS.length];
+    const outfit = golden ? 0xf0b93e : GUEST_OUTFITS[n % GUEST_OUTFITS.length];
     const hat = GUEST_HATS[n % GUEST_HATS.length];
-    // 毛衣（梯形盖住围裙与托盘感）
-    g.fillStyle(outfit, 1);
-    g.fillPoints([
-      { x: -33, y: -90 }, { x: 33, y: -90 }, { x: 47, y: -16 }, { x: -47, y: -16 },
-    ], true);
-    g.fillEllipse(0, -16, 94, 20);
-    g.fillStyle(0xffffff, 0.35);
-    g.fillRoundedRect(-40, -58, 80, 9, 4);
-    g.fillRoundedRect(-44, -38, 88, 9, 4);
-    g.fillStyle(outfit, 1);
-    g.lineStyle(3, 0x5a3a20, 0.35);
-    g.strokeEllipse(0, -90, 48, 17); // 领口
-    g.fillStyle(0xffffff, 0.9);
-    g.fillCircle(0, -72, 4); g.fillCircle(0, -54, 4); // 纽扣
-    // 挎包：斜挎带 + 包身
-    g.lineStyle(7, 0x6b4a2f, 1);
-    g.lineBetween(-28, -86, 44, -44);
-    g.fillStyle(hat, 1);
-    g.fillRoundedRect(26, -56, 44, 38, 10);
-    g.lineStyle(3, 0x5a3a20, 0.4);
-    g.strokeRoundedRect(26, -56, 44, 38, 10);
-    g.lineBetween(26, -42, 70, -42);
-    g.fillStyle(0xf5c542, 1); g.fillCircle(48, -42, 5);
-    // 帽子四款轮换（金色顾客戴皇冠）
+    const shade = Phaser.Display.Color.IntegerToColor(outfit).darken(22).color;
+    const lite = Phaser.Display.Color.IntegerToColor(outfit).lighten(14).color;
+    // 毛衣：肩窄下摆微宽的贴体形（不再大梯形裙），描边+右下阴影+左上高光
+    const body = [
+      { x: -27, y: -92 }, { x: 27, y: -92 }, { x: 36, y: -58 },
+      { x: 39, y: -20 }, { x: 30, y: -13 }, { x: -30, y: -13 },
+      { x: -39, y: -20 }, { x: -36, y: -58 },
+    ];
+    g.fillStyle(outfit, 1); g.fillPoints(body, true);
+    g.fillStyle(shade, 0.55); // 右侧阴影面
+    g.fillPoints([{ x: 12, y: -92 }, { x: 27, y: -92 }, { x: 36, y: -58 },
+      { x: 39, y: -20 }, { x: 30, y: -13 }, { x: 12, y: -13 }], true);
+    g.fillStyle(lite, 0.5); // 左肩高光
+    g.fillEllipse(-19, -78, 22, 30);
+    g.lineStyle(4, OUTLINE, 0.55); g.strokePoints(body, true);
+    // 奶油横纹（细、带描边感）+ 罗纹下摆
+    g.fillStyle(0xfff3d6, 0.85);
+    g.fillRoundedRect(-34, -56, 68, 7, 3);
+    g.fillRoundedRect(-36, -38, 72, 7, 3);
+    g.lineStyle(2.5, OUTLINE, 0.28);
+    for (let x = -28; x <= 28; x += 8) g.lineBetween(x, -21, x, -14);
+    // V 领奶油内搭 + 纽扣
+    g.fillStyle(0xfff8ee, 1);
+    g.fillTriangle(-13, -93, 13, -93, 0, -74);
+    g.lineStyle(3, OUTLINE, 0.4);
+    g.lineBetween(-13, -93, 0, -74); g.lineBetween(13, -93, 0, -74);
+    g.fillStyle(0xfff8ee, 0.95);
+    g.fillCircle(0, -66, 3.5); g.fillCircle(0, -48, 3.5);
+    g.lineStyle(1.8, OUTLINE, 0.4);
+    g.strokeCircle(0, -66, 3.5); g.strokeCircle(0, -48, 3.5);
+    // 挎包：斜挎带（描边）+ 小包身（翻盖阴影+金扣），不抢主体
+    g.lineStyle(9, OUTLINE, 0.45); g.lineBetween(-24, -88, 34, -46);
+    g.lineStyle(6, 0x6b4a2f, 1); g.lineBetween(-24, -88, 34, -46);
+    g.fillStyle(hat, 1); g.fillRoundedRect(20, -56, 38, 33, 9);
+    g.fillStyle(Phaser.Display.Color.IntegerToColor(hat).darken(18).color, 0.8);
+    g.fillRoundedRect(20, -56, 38, 13, 9); // 翻盖
+    g.lineStyle(3.5, OUTLINE, 0.55); g.strokeRoundedRect(20, -56, 38, 33, 9);
+    g.fillStyle(0xf5c542, 1); g.fillCircle(39, -43, 4.5);
+    g.lineStyle(2, OUTLINE, 0.5); g.strokeCircle(39, -43, 4.5);
+    // 帽子四款：小一号、坐两耳之间不盖脸，统一描边+阴影面（金色顾客戴皇冠）
+    const hatShade = Phaser.Display.Color.IntegerToColor(hat).darken(20).color;
     if (golden) {
-      g.fillStyle(0xf5c542, 1);
-      g.fillPoints([
-        { x: -34, y: -138 }, { x: -34, y: -168 }, { x: -16, y: -148 },
-        { x: 0, y: -176 }, { x: 16, y: -148 }, { x: 34, y: -168 }, { x: 34, y: -138 },
-      ], true);
-      g.fillStyle(0xb5524a, 1); g.fillCircle(0, -146, 6);
-      g.fillStyle(0x4a7ab5, 1); g.fillCircle(-20, -146, 5); g.fillCircle(20, -146, 5);
+      const crown = [
+        { x: -27, y: -140 }, { x: -27, y: -166 }, { x: -13, y: -149 },
+        { x: 0, y: -174 }, { x: 13, y: -149 }, { x: 27, y: -166 }, { x: 27, y: -140 },
+      ];
+      g.fillStyle(0xf5c542, 1); g.fillPoints(crown, true);
+      g.lineStyle(3.5, OUTLINE, 0.5); g.strokePoints(crown, true);
+      g.fillStyle(0xb5524a, 1); g.fillCircle(0, -147, 5.5);
+      g.fillStyle(0x8aa873, 1); g.fillCircle(-16, -147, 4.5); g.fillCircle(16, -147, 4.5);
     } else if (n % 4 === 0) { // 鸭舌帽
-      g.fillStyle(hat, 1);
-      g.fillEllipse(0, -140, 82, 46);
-      g.fillEllipse(38, -132, 52, 14);
-      g.fillStyle(0xffffff, 0.85); g.fillCircle(0, -160, 6);
+      g.fillStyle(hat, 1); g.fillEllipse(0, -146, 64, 38);
+      g.fillStyle(hatShade, 0.7); g.fillEllipse(14, -142, 40, 28);
+      g.lineStyle(3.5, OUTLINE, 0.5); g.strokeEllipse(0, -146, 64, 38);
+      g.fillStyle(hat, 1); g.fillEllipse(32, -136, 42, 12);
+      g.strokeEllipse(32, -136, 42, 12);
+      g.fillStyle(0xfff3d6, 1); g.fillCircle(0, -162, 5);
     } else if (n % 4 === 1) { // 毛线帽
-      g.fillStyle(hat, 1);
-      g.fillRoundedRect(-40, -168, 80, 34, 16);
-      g.fillStyle(0xffffff, 0.55); g.fillRoundedRect(-40, -144, 80, 11, 5);
-      g.fillStyle(0xfff8ee, 1); g.fillCircle(0, -172, 12);
+      g.fillStyle(hat, 1); g.fillRoundedRect(-32, -168, 64, 30, 15);
+      g.fillStyle(hatShade, 0.65); g.fillRoundedRect(6, -168, 26, 30, 13);
+      g.lineStyle(3.5, OUTLINE, 0.5); g.strokeRoundedRect(-32, -168, 64, 30, 15);
+      g.fillStyle(0xfff3d6, 1); g.fillRoundedRect(-32, -146, 64, 10, 5);
+      g.lineStyle(2.5, OUTLINE, 0.35); g.strokeRoundedRect(-32, -146, 64, 10, 5);
+      g.fillStyle(0xfff8ee, 1); g.fillCircle(0, -172, 10);
+      g.strokeCircle(0, -172, 10);
     } else if (n % 4 === 2) { // 蝴蝶结
       g.fillStyle(hat, 1);
-      g.fillEllipse(-24, -156, 44, 26); g.fillEllipse(24, -156, 44, 26);
-      g.fillStyle(0xffffff, 0.8); g.fillCircle(0, -156, 9);
+      g.fillEllipse(-19, -158, 36, 22); g.fillEllipse(19, -158, 36, 22);
+      g.lineStyle(3.5, OUTLINE, 0.5);
+      g.strokeEllipse(-19, -158, 36, 22); g.strokeEllipse(19, -158, 36, 22);
+      g.fillStyle(0xfff3d6, 1); g.fillCircle(0, -158, 7.5);
+      g.strokeCircle(0, -158, 7.5);
     } else { // 草帽
-      g.fillStyle(0xf2d492, 1);
-      g.fillEllipse(0, -138, 104, 20);
-      g.fillEllipse(0, -148, 56, 34);
-      g.fillStyle(hat, 1); g.fillRoundedRect(-28, -146, 56, 9, 4);
+      g.fillStyle(0xf2d492, 1); g.fillEllipse(0, -140, 86, 17);
+      g.lineStyle(3.5, OUTLINE, 0.5); g.strokeEllipse(0, -140, 86, 17);
+      g.fillStyle(0xe8c47e, 1); g.fillEllipse(0, -149, 46, 28);
+      g.strokeEllipse(0, -149, 46, 28);
+      g.fillStyle(hat, 1); g.fillRoundedRect(-23, -147, 46, 8, 4);
     }
     return this.add.container(0, 0, [g]);
   }
@@ -533,9 +622,29 @@ export class CafeScene extends Phaser.Scene {
       this.decorLayer.add(sign);
     }
     if (this.owned.size >= 4) {
-      const plants = this.add.text(52, 452, '🪴', { fontSize: '52px' }).setOrigin(0.5);
-      const plants2 = this.add.text(W - 52, 452, '🌿', { fontSize: '52px' }).setOrigin(0.5);
-      this.decorLayer.add([plants, plants2]);
+      // 手绘盆栽（陶土盆+鼠尾草叶+描边），不用 emoji 拼贴
+      const pg = this.add.graphics();
+      for (const px of [52, W - 52]) {
+        pg.fillStyle(0xc96f4a, 1);
+        pg.fillPoints([
+          { x: px - 24, y: 452 }, { x: px + 24, y: 452 },
+          { x: px + 17, y: 492 }, { x: px - 17, y: 492 },
+        ], true);
+        pg.lineStyle(3.5, OUTLINE, 0.5);
+        pg.strokePoints([
+          { x: px - 24, y: 452 }, { x: px + 24, y: 452 },
+          { x: px + 17, y: 492 }, { x: px - 17, y: 492 },
+        ], true);
+        pg.fillStyle(0xb5524a, 1); pg.fillRoundedRect(px - 27, 440, 54, 14, 6);
+        pg.strokeRoundedRect(px - 27, 440, 54, 14, 6);
+        pg.fillStyle(0x8aa873, 1);
+        for (const [dx, dy, w2, h2] of [[-18, 420, 30, 44], [0, 408, 34, 54], [18, 420, 30, 44]] as const) {
+          pg.fillEllipse(px + dx, dy, w2, h2);
+          pg.lineStyle(3, OUTLINE, 0.4); pg.strokeEllipse(px + dx, dy, w2, h2);
+        }
+        pg.fillStyle(0xa8c48e, 0.8); pg.fillEllipse(px - 6, 414, 16, 30);
+      }
+      this.decorLayer.add(pg);
     }
   }
 
@@ -548,8 +657,8 @@ export class CafeScene extends Phaser.Scene {
   /** 里程碑全屏小演出：暖光 + 大横幅 + 金币雨 + 全场跳。 */
   private celebrate(title: string, sub: string): void {
     this.lastCelebrateAt = Date.now();
-    const flash = this.add.rectangle(W / 2, H / 2, W, H, 0xfff3c4, 0.45).setDepth(68);
-    this.tweens.add({ targets: flash, alpha: 0, duration: 800, onComplete: () => flash.destroy() });
+    const flash = this.add.rectangle(W / 2, H / 2, W, H, 0xffe2a0, 0.13).setDepth(68);
+    this.tweens.add({ targets: flash, alpha: 0, duration: 500, onComplete: () => flash.destroy() });
     this.celebrateBox?.destroy();
     const g = this.add.graphics();
     g.fillStyle(0xfff8ee, 0.97); g.fillRoundedRect(-320, -78, 640, 156, 30);
@@ -834,7 +943,8 @@ export class CafeScene extends Phaser.Scene {
   private startParty(mult: number, leftSec: number,
     b: { lastBonus: string; lastBonusCoins: number }): void {
     this.partyOn = true;
-    this.tweens.add({ targets: this.rushOverlay, alpha: 0.22, duration: 500 });
+    this.showPartyDecor();
+    this.tweens.add({ targets: this.rushOverlay, alpha: 0.06, duration: 500 }); // 薄暖罩, 不发白
     this.confettiEmitter.start();
     this.coinRainEmitter.start();
     this.celebrate(t('event.party.name'),
@@ -864,8 +974,50 @@ export class CafeScene extends Phaser.Scene {
     });
   }
 
+  /** 派对热闹感靠彩旗+金边框+跳舞+彩带，不靠全屏白罩。 */
+  private showPartyDecor(): void {
+    this.partyDecor?.destroy();
+    const c = this.add.container(0, -70).setDepth(45).setAlpha(0);
+    const g = this.add.graphics();
+    const flagColors = [0xc96f4a, 0xf5c542, 0x8aa873, 0xd98a94, 0xdfa94e, 0xb5524a];
+    for (let row = 0; row < 2; row++) {
+      const y0 = 26 + row * 52;
+      g.lineStyle(3, OUTLINE, 0.55);
+      g.beginPath(); g.moveTo(-10, y0);
+      g.lineTo(W / 2, y0 + 54); g.lineTo(W + 10, y0); g.strokePath();
+      for (let i = 0; i < 22; i++) {
+        const t = (i + 0.5) / 22;
+        const x = t * W;
+        const y = y0 + Math.sin(t * Math.PI) * 54;
+        g.fillStyle(flagColors[(i + row * 3) % flagColors.length], 0.96);
+        g.fillTriangle(x - 15, y, x + 15, y, x, y + 34);
+        g.lineStyle(2, OUTLINE, 0.4);
+        g.strokeTriangle(x - 15, y, x + 15, y, x, y + 34);
+      }
+    }
+    // 金色边框光（呼吸），框住画面不糊中心
+    const frame = this.add.graphics();
+    frame.lineStyle(10, 0xf5c542, 0.5);
+    frame.strokeRoundedRect(7, 7, W - 14, H - 14, 26);
+    frame.lineStyle(3, 0xffe9a8, 0.8);
+    frame.strokeRoundedRect(14, 14, W - 28, H - 28, 22);
+    c.add([g, frame]);
+    this.partyDecor = c;
+    this.tweens.add({ targets: c, y: 0, alpha: 1, duration: 450, ease: 'Back.easeOut' });
+    this.tweens.add({ targets: frame, alpha: 0.45, duration: 620, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    this.tweens.add({ targets: g, y: 5, duration: 780, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+  }
+
   private endParty(): void {
     this.partyOn = false;
+    if (this.partyDecor) {
+      const decor = this.partyDecor;
+      this.partyDecor = null;
+      this.tweens.add({
+        targets: decor, y: -70, alpha: 0, duration: 420, ease: 'Sine.easeIn',
+        onComplete: () => decor.destroy(),
+      });
+    }
     this.tweens.add({ targets: this.rushOverlay, alpha: 0, duration: 700 });
     this.confettiEmitter.stop();
     this.coinRainEmitter.stop();
@@ -927,7 +1079,7 @@ export class CafeScene extends Phaser.Scene {
 
   private startMiniRush(): void {
     this.miniRushUntil = this.time.now + TAP_RULES.comboRushSec * 1000;
-    this.tweens.add({ targets: this.miniRushOverlay, alpha: 0.2, duration: 350 });
+    this.tweens.add({ targets: this.miniRushOverlay, alpha: 0.07, duration: 350 });
     this.time.delayedCall(TAP_RULES.comboRushSec * 1000,
       () => this.tweens.add({ targets: this.miniRushOverlay, alpha: 0, duration: 700 }));
     const banner = this.add.text(W / 2, H * 0.34, this.zh() ? '🔥 高峰 ×3 🔥' : '🔥 RUSH ×3 🔥', {
@@ -956,7 +1108,7 @@ export class CafeScene extends Phaser.Scene {
     this.fitHeight(img, height);
     // 托盘 + 杯子，端在身前，反相小颠
     const tray = this.add.container(height * 0.3, -height * 0.42);
-    const plate = this.add.ellipse(0, 8, 64, 14, 0xc9c9c9, 1).setStrokeStyle(2, 0x8a8a8a);
+    const plate = this.add.ellipse(0, 8, 64, 14, 0xfff3d6, 1).setStrokeStyle(2.5, OUTLINE, 0.5);
     const cup = this.add.text(0, -8, trayEmoji, { fontSize: '30px' }).setOrigin(0.5);
     tray.add([plate, cup]);
     this.tweens.add({ targets: tray, y: tray.y - 5, rotation: 0.06, duration: 380, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
@@ -970,8 +1122,11 @@ export class CafeScene extends Phaser.Scene {
       toque.fillCircle(0, -126 * u, 20 * u);
       toque.fillCircle(19 * u, -116 * u, 17 * u);
       toque.fillRoundedRect(-27 * u, -114 * u, 54 * u, 17 * u, 6 * u);
-      toque.lineStyle(2.5, 0xd8c6a8, 1);
+      toque.fillStyle(0xf3e2c2, 0.8); // 帽侧阴影, 不再纯白 blob
+      toque.fillCircle(19 * u, -114 * u, 15 * u);
+      toque.lineStyle(3, OUTLINE, 0.4);
       toque.strokeRoundedRect(-27 * u, -114 * u, 54 * u, 17 * u, 6 * u);
+      toque.strokeCircle(0, -126 * u, 20 * u);
       toque.fillStyle(0xb5524a, 1);
       toque.fillTriangle(-13 * u, -72 * u, 13 * u, -72 * u, 0, -52 * u);
       parts.push(toque);
@@ -1098,8 +1253,8 @@ export class CafeScene extends Phaser.Scene {
     if (!t) {
       if (this.floaterPool.length >= 12) return;
       t = this.add.text(0, 0, '', {
-        fontFamily: 'Georgia, serif', fontStyle: 'bold',
-        stroke: '#8a5a3b', strokeThickness: 5,
+        fontFamily: '"PingFang SC", "Microsoft YaHei", sans-serif', fontStyle: 'bold',
+        stroke: '#5a3a20', strokeThickness: 5,
       }).setOrigin(0.5).setDepth(65);
       this.floaterPool.push(t);
     }
@@ -1278,7 +1433,7 @@ export class CafeScene extends Phaser.Scene {
         break;
       }
       case 'rush':
-        this.tweens.add({ targets: this.rushOverlay, alpha: e.on ? 0.22 : 0, duration: 600 });
+        this.tweens.add({ targets: this.rushOverlay, alpha: e.on ? 0.06 : 0, duration: 600 });
         if (e.on) {
           this.queue.forEach((g) => this.tweens.add(
             { targets: g.bubble, scale: 1.35, duration: 160, yoyo: true }));
@@ -1302,8 +1457,8 @@ export class CafeScene extends Phaser.Scene {
       case 'milestone': {
         // 通用里程碑只做小演出；大横幅留给首店员/4 站点/声望/摊位升档
         if (Date.now() - this.lastCelebrateAt > 2600) {
-          const flash = this.add.rectangle(W / 2, H / 2, W, H, 0xfff3c4, 0.4).setDepth(55);
-          this.tweens.add({ targets: flash, alpha: 0, duration: 700, onComplete: () => flash.destroy() });
+          const flash = this.add.rectangle(W / 2, H / 2, W, H, 0xffe2a0, 0.11).setDepth(55);
+          this.tweens.add({ targets: flash, alpha: 0, duration: 500, onComplete: () => flash.destroy() });
           this.coinEmitter.explode(22, W / 2, H * 0.45);
           this.floater(W / 2, 300, '🎉', 52, '#ffd75d');
         }
@@ -1363,7 +1518,21 @@ export class CafeScene extends Phaser.Scene {
       g.fillStyle = '#c9931a'; g.font = 'bold 20px sans-serif';
       g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('¢', 20, 21);
     });
-    mk('confetti', 14, 8, (g) => { g.fillStyle = '#f2a7bb'; g.fillRect(0, 0, 5, 8); g.fillStyle = '#ffd75d'; g.fillRect(5, 0, 4, 8); g.fillStyle = '#8fd0a8'; g.fillRect(9, 0, 5, 8); });
+    mk('confetti', 16, 10, (g) => { // 单片圆角白纸片, 颜色全靠 tint(旧三色条纹显脏)
+      g.fillStyle = '#ffffff'; g.beginPath(); g.roundRect(1, 1, 14, 8, 3); g.fill();
+      g.fillStyle = 'rgba(90,58,32,.18)'; g.beginPath(); g.roundRect(1, 6, 14, 3, 2); g.fill();
+    });
+    mk('vignette', W, H, (g) => { // 暖暗角+顶部暖光: 全场同一光线
+      const rg = g.createRadialGradient(W / 2, H * 0.46, H * 0.34, W / 2, H * 0.52, H * 0.92);
+      rg.addColorStop(0, 'rgba(90,50,20,0)');
+      rg.addColorStop(0.72, 'rgba(90,50,20,0.05)');
+      rg.addColorStop(1, 'rgba(74,42,18,0.24)');
+      g.fillStyle = rg; g.fillRect(0, 0, W, H);
+      const lg = g.createLinearGradient(0, 0, 0, H * 0.4);
+      lg.addColorStop(0, 'rgba(255,214,140,0.10)');
+      lg.addColorStop(1, 'rgba(255,214,140,0)');
+      g.fillStyle = lg; g.fillRect(0, 0, W, H * 0.4);
+    });
     mk('star-fallback', 40, 40, (g) => {
       g.fillStyle = '#ffd75d'; g.font = '34px sans-serif';
       g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('★', 20, 22);
