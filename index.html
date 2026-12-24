@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
 <title>Cozy Cat Café — Idle Cat Café Tycoon</title>
 <meta name="description" content="Run the coziest cat café in town. Tap, hire cat staff, unlock stations and prestige for stars." />
+<!-- 首载(C路): 首屏图预热在 main.ts startScene 与 scene chunk 并行做;
+     link preload 与 Phaser XHR 缓存对不上会重复下载(实测), 故不用。 -->
 <style>
   :root{
     --cream:#fff8ee; --paper:#fff3d6; --ink:#4a3220; --ink-dim:#9a7a5c;
@@ -247,15 +249,15 @@
     .p-col{line-height:1.42}
   }
 </style>
-  <script type="module" crossorigin src="./assets/index-BcZJttVY.js"></script>
+  <script type="module" crossorigin src="./assets/app-BSx2vVek.js"></script>
 </head>
 <body>
 <div id="app">
   <header id="topbar">
     <div id="title">🐱 Cozy Cat Café</div>
-    <div class="pill" id="coin-pill"><img src="assets/icon-coin.webp" alt="" onerror="this.outerHTML='<span class=ico>🪙</span>'"><span id="coins">0</span></div>
+    <div class="pill" id="coin-pill"><img src="assets/icon-coin.webp" alt="" fetchpriority="high" decoding="async" onerror="this.outerHTML='<span class=ico>🪙</span>'"><span id="coins">0</span></div>
     <div class="pill" id="rate-pill"><span id="rate">0/sec</span></div>
-    <div class="pill" id="star-pill"><img src="assets/icon-star.webp" alt="" onerror="this.outerHTML='<span class=ico>⭐</span>'"><span id="stars">0</span></div>
+    <div class="pill" id="star-pill"><img src="assets/icon-star.webp" alt="" decoding="async" onerror="this.outerHTML='<span class=ico>⭐</span>'"><span id="stars">0</span></div>
   </header>
   <div id="main">
     <section id="stage">
@@ -267,7 +269,7 @@
       </div>
       <div id="banner"><div class="b-title"></div><div class="b-desc"></div><div class="b-count"></div></div>
       <div id="event-timer" style="position:absolute;right:12px;top:12px;z-index:22;background:rgba(74,50,32,.72);color:#ffe9a8;border-radius:999px;padding:5px 14px;font-weight:900;font-size:13px;font-variant-numeric:tabular-nums;pointer-events:none"></div>
-      <div id="tap-hint"></div>
+      <div id="tap-hint">🐱 Cozy Cat Café…</div>
     </section>
     <aside id="panel">
       <nav id="tabs"></nav>
