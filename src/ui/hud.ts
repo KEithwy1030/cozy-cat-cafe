@@ -143,6 +143,10 @@ export class Hud {
   private urgentToasts = new Set<string>();
   private bannerTimer = 0;
   private dilemmaPill: HTMLButtonElement | null = null;
+  /** 最近一张决策卡实际打开的时刻(epoch ms, 手动点药丸也算)。
+   *  main 的节流队列与 showChoices 的开卡守门都以它算 40 秒间隔——
+   *  以实际打开为准, 不以调用为准(hud 内部还要等停手/弹窗互斥)。 */
+  lastChoiceOpenedAt = 0;
   private settingsEls: {
     sel: HTMLSelectElement; sound: HTMLButtonElement; music: HTMLButtonElement;
     labels: HTMLElement[]; sig: string;
@@ -1657,8 +1661,11 @@ export class Hud {
     this.guardOverlay($('modal-overlay')); // 开启瞬间不抢玩家为底层发起的点按
     return new Promise((resolve) => { this.modalResolve = resolve; });
   }
-  /** 专精二选一 / 天赋三选一：点卡即选；也可稍后再选（不丢失，稍后重弹）。 */
-  async showChoices(opts: { icon: string; title: string; body: string; options: ChoiceOption[]; dilemma?: boolean }): Promise<string> {
+  /** 专精二选一 / 天赋三选一：点卡即选；也可稍后再选（不丢失，稍后重弹）。
+   *  auto=true 是系统自动弹卡：开卡瞬间再守一次节流(距上张卡打开 ≥40 秒、
+   *  派对进行中不弹)，防 main 排队期间派对刚开始/上一张卡刚打开就叠上来；
+   *  玩家自己点药丸打开(auto 缺省)不守门，点了就开。 */
+  async showChoices(opts: { icon: string; title: string; body: string; options: ChoiceOption[]; dilemma?: boolean; auto?: boolean }): Promise<string> {
     // 二选一优先：故事弹窗已改停手后才弹（见 openStoryModal），不会抢在选择卡前面；
     // 这里只等已打开的弹窗关掉，不叠弹窗
     await new Promise((r) => setTimeout(r, 750));
@@ -1678,7 +1685,15 @@ export class Hud {
       const idleDeadline = Date.now() + 2500;
       while (performance.now() - this.lastInputAt < 600 && Date.now() < idleDeadline)
         await new Promise((r) => setTimeout(r, 120));
-      if (!document.querySelector('#modal-overlay.on, #daily-overlay.on')) break;
+      if (document.querySelector('#modal-overlay.on, #daily-overlay.on')) continue;
+      // 自动弹卡节流守门：派对高潮期不打断连点，距上张决策卡打开不足
+      // 40 秒继续排队等(不丢弃)；手动点药丸不受此限。
+      if (opts.auto && (this.partyLeftSec > 0
+        || (this.lastChoiceOpenedAt > 0 && Date.now() - this.lastChoiceOpenedAt < 40000))) {
+        await new Promise((r) => setTimeout(r, 300));
+        continue;
+      }
+      break;
     }
     $('choice-ico').textContent = opts.icon;
     $('choice-title').textContent = opts.title;
@@ -1784,19 +1799,25 @@ export class Hud {
         wrap.append(card);
       }
       $('choice-overlay').classList.toggle('dilemma', Boolean(opts.dilemma));
+      this.lastChoiceOpenedAt = Date.now();
+      $('choice-overlay').dataset.auto = opts.auto ? '1' : '0';
+      $('choice-overlay').dataset.openedAt = String(this.lastChoiceOpenedAt);
+      $('choice-overlay').dataset.cardTitle = opts.title;
       $('choice-overlay').classList.add('on');
       this.guardOverlay($('choice-overlay')); // 开启瞬间不抢点击，卡片 400ms 后可点
     });
   }
-  /** 抉择事件非强制入口：小药丸挂舞台右下，点开才弹二选一；暂缓后由 main 定时再挂。 */
-  showDilemmaPill(onOpen: () => void): void {
+  /** 抉择事件非强制入口：小药丸挂舞台右下(红点+脉冲在 index.html 样式里)，
+   *  点开才弹二选一；暂缓后由 main 定时再挂。label 可写明是哪张卡
+   *  (如第 2/3 站小专精只挂药丸，玩家一眼知道点开是什么)。 */
+  showDilemmaPill(onOpen: () => void, label?: string): void {
     if (!this.dilemmaPill) {
       const b = document.createElement('button');
       b.id = 'dilemma-pill';
       $('stage').append(b);
       this.dilemmaPill = b;
     }
-    this.dilemmaPill.textContent = this.t('dilemma.pill');
+    this.dilemmaPill.textContent = label ?? this.t('dilemma.pill');
     this.dilemmaPill.style.display = '';
     this.dilemmaPill.onclick = () => { this.hideDilemmaPill(); onOpen(); };
   }

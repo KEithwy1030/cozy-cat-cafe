@@ -83,13 +83,15 @@ def dismiss_modals(page, max_n=4):
         page.click('#modal-primary'); page.wait_for_timeout(600)
     return titles
 
-def handle_choices(page, pick_rule, max_n=5, shot_prefix=None):
+def handle_choices(page, pick_rule, max_n=5, shot_prefix=None, wait_ms=6000):
+    # wait_ms: 卡密度轮自动弹间隔≥40秒, prestige 后天赋/多张专精排队
+    # 延后是新设计(不丢弃), 等待期望同步到 50 秒(非游戏bug)。
     """处理抉择队列(天赋/路线/专精): 记录每张卡全文, 按 pick_rule(title, cards)->index 真点。
     返回 [(title, [card_texts], picked_index)]。"""
     seen = []
     for i in range(max_n):
         try:
-            page.wait_for_selector('#choice-overlay.on', timeout=6000)
+            page.wait_for_selector('#choice-overlay.on', timeout=wait_ms)
         except Exception:
             break
         page.wait_for_timeout(400)
@@ -145,7 +147,10 @@ try:
 
         # ===== 2) FAST-FORWARD 到首次 prestige 门槛(改存档, 非真玩) =====
         # runLifetime 25M -> pending=floor(sqrt(25M/1M))=5 星; 奶站已选专精, 意式 25 台待选专精
+        # timeSec=3600: 卡密度轮首卡≥75秒, 快进存档须同步成熟时序,
+        # 否则专精卡按新设计排队延后(非游戏bug, 与 regression P1-10 同口径)。
         seed(page, f"""st.coins=9000000; st.runLifetime=25000000; st.allTimeLifetime=25000000;
+            st.timeSec=3600;
             st.stars=0; st.prestigeCount=0; st.totalClicks=900; st.earlyPath='goldenClaw';
             st.stations.milkSaucer.owned=25; st.stations.milkSaucer.manager=true;
             st.stations.espresso.owned=25; st.stations.espresso.manager=true;
@@ -172,7 +177,7 @@ try:
             for i, c in enumerate(cards):
                 if any(k in c for k in ('点按', '点击', 'Tap', 'Click')): return i
             return 0
-        seen = handle_choices(page, pick_talent, max_n=2, shot_prefix='longrun-05-talent1')
+        seen = handle_choices(page, pick_talent, max_n=1, shot_prefix='longrun-05-talent1', wait_ms=50000)
         talent_cards = seen[0][1] if seen else []
         check('天赋三选一出现(3卡)', len(talent_cards) == 3, talent_cards)
         dismiss_modals(page)
@@ -233,13 +238,13 @@ try:
             st.stations.croissantOven.owned=25; st.stations.croissantOven.manager=true;
             st.stations.cakeStand.owned=10; st.stations.cakeStand.manager=true; {CALM}""")
         reload(page, 2000); dismiss_modals(page)
-        seen = handle_choices(page, lambda t, c: 0, max_n=3, shot_prefix='longrun-10-spec2')
+        seen = handle_choices(page, lambda t, c: 0, max_n=2, shot_prefix='longrun-10-spec2', wait_ms=50000)
         dismiss_modals(page)
         step('ff2-pre-prestige', coins=coins(page), stars=stars(page), rate=rate(page), choices=len(seen))
         page_txt, modal = do_prestige(page, '11-second')
         check('二次prestige页显示+10星', '+10' in page_txt, page_txt[:200])
         check('二次prestige页乘数×2.9->×3.9(log公式)', ('×2.9' in page_txt and '×3.9' in page_txt), page_txt[:260])
-        seen = handle_choices(page, pick_talent, max_n=2, shot_prefix='longrun-12-talent2')
+        seen = handle_choices(page, pick_talent, max_n=1, shot_prefix='longrun-12-talent2', wait_ms=50000)
         check('二次天赋三选一(3卡)', bool(seen) and len(seen[0][1]) == 3, seen)
         dismiss_modals(page)
         step('post-prestige2', coins=coins(page), stars=stars(page), rate=rate(page))

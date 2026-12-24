@@ -299,9 +299,22 @@ async function boot(): Promise<void> {
     hud.toast(outcome === 'capped' ? t('share.capped')
       : outcome === 'failed' ? t('share.failed') : t('boost.cancelled'), true);
   };
+  const storyQueuedFor = new Set<number>();
   const showStory = (index: number) => {
     const ch = game.storyChapters()[index];
     if (!ch || index <= meta.storyShown) return;
+    // 首局前 75 秒零弹窗(与首张决策卡同门)：故事也排队延后，不抢首分钟
+    // 点顾客攒雇猫钱；到点后 hud 还会等停手/避派对，不与决策卡叠。
+    const st = (game as unknown as Record<string, any>).state ?? {}; // eslint-disable-line @typescript-eslint/no-explicit-any
+    if (!isDemo && (Number(st.prestigeCount) || 0) === 0
+      && typeof st.timeSec === 'number' && st.timeSec < 75) {
+      if (!storyQueuedFor.has(index)) {
+        storyQueuedFor.add(index);
+        setTimeout(() => { storyQueuedFor.delete(index); showStory(index); },
+          (75 - st.timeSec) * 1000 + 200);
+      }
+      return;
+    }
     meta.storyShown = index;
     const title = t(ch.titleKey);
     setTimeout(() => void hud.modal({
@@ -317,6 +330,39 @@ async function boot(): Promise<void> {
   // ---------- 专精二选一 / 天赋三选一（排队弹窗，不与故事/离线弹窗叠） ----------
   let choosing = false;
   let choicesSnoozedUntil = 0; // 稍后再选: 2 分钟后重弹, 不丢失
+  // ---------- 决策卡全局节流队列（治 5 分钟 7 张自动弹打断经营） ----------
+  // 任意两张自动弹卡间隔 ≥40 秒(以实际打开时刻算, hud 打点)，后到排队
+  // 延后不丢弃；派对进行中不弹，延后到派对结束；首局首张不早于开局
+  // 75 秒(首分钟零弹窗，首个派对 60–75 秒也不被卡打断)。玩家自己点
+  // 药丸打开不受节流，但同样刷新间隔计时。排队期间构筑/抉择卡先挂
+  // 药丸+红点，玩家想提前选随时能点。
+  const CARD_GAP_MS = 40000;
+  const FIRST_CARD_RUN_SEC = 75;
+  function autoCardWaitMs(): number {
+    let wait = 0;
+    const st = (game as unknown as Record<string, any>).state ?? {}; // eslint-disable-line @typescript-eslint/no-explicit-any
+    if ((Number(st.prestigeCount) || 0) === 0 && typeof st.timeSec === 'number')
+      wait = Math.max(wait, (FIRST_CARD_RUN_SEC - st.timeSec) * 1000);
+    if (hud.lastChoiceOpenedAt > 0)
+      wait = Math.max(wait, hud.lastChoiceOpenedAt + CARD_GAP_MS - Date.now());
+    const party = gv().partyLeftSec ?? 0;
+    if (party > 0) wait = Math.max(wait, party * 1000 + 250);
+    return Math.max(0, wait);
+  }
+  let cardRetryTimer = 0;
+  let cardRetryAt = 0;
+  /** 节流/暂缓到期主动重试，不靠 15 秒轮询把排队卡再拖一截。 */
+  function scheduleCardRetry(waitMs: number): void {
+    if (isDemo) return;
+    const at = Date.now() + Math.max(250, waitMs + 150);
+    if (cardRetryAt && cardRetryAt <= at) return; // 已有更早的重试排着
+    if (cardRetryTimer) clearTimeout(cardRetryTimer);
+    cardRetryAt = at;
+    cardRetryTimer = window.setTimeout(() => {
+      cardRetryTimer = 0; cardRetryAt = 0;
+      void processChoices();
+    }, at - Date.now());
+  }
   const SPEC_ICONS: Record<string, string> = {
     goldenClaw: '👆', quickPaws: '🐾',
     milkDoubleCream: '🥛', milkWarmRefill: '👆',
@@ -400,42 +446,63 @@ async function boot(): Promise<void> {
       },
     };
   }
+  /** 构筑卡自动弹名额按轮次记：prestige 后特质/第1站小专精重新示范一次。 */
+  function buildKey(id: string): string {
+    const pc = Number((game as unknown as Record<string, any>) // eslint-disable-line @typescript-eslint/no-explicit-any
+      .state?.prestigeCount) || 0;
+    return `${pc}:${id}`;
+  }
   function maybeDilemmaPill(): void {
-    if (Date.now() < dilemmaSnoozedUntil) return;
+    if (Date.now() < dilemmaSnoozedUntil) {
+      scheduleCardRetry(dilemmaSnoozedUntil - Date.now());
+      return;
+    }
     const d = readDilemma();
     if (!d) { hud.hideDilemmaPill(); dilemmaPillFor = ''; return; }
-    // 首个限时抉择自动弹一次让玩家知道有这回事；之后只挂脉冲药丸不打断。
-    // 构筑卡（特质/10级小专精）是本局永久决策，每张都自动弹一次：
-    // 只挂药丸时盲测 5 分钟没人发现小专精（特质已用掉首弹名额）。
-    // 弹窗/选择卡/待选专精天赋/派对高潮期先挂药丸，下轮再试自动弹。
+    // 自动弹名额(治密度)：猫特质、第 1 站 10 级小专精(示范，玩家学会
+    // 点药丸)、首个限时抉择各自动弹一次；第 2/3 站小专精与之后的限时
+    // 抉择只挂药丸+红点。全部自动弹受全局节流队列管(≥40 秒/避派对/
+    // 首局 ≥75 秒)，排队期间先挂药丸，玩家可提前点开，不丢弃。
+    // 弹窗/选择卡/待选专精天赋在前时也先挂药丸，轮到再自动弹。
     const resolved = Number((game as unknown as Record<string, any>) // eslint-disable-line @typescript-eslint/no-explicit-any
       .state?.dilemmasResolved) || 0;
     const v = gv();
     const busy = choosing || v.talentOffer.length > 0 || v.pendingSpecs.length > 0
       || (v.partyLeftSec ?? 0) > 0 || document.querySelector('.overlay.on, #daily-overlay.on') !== null;
     const isBuild = d.id === 'catTrait' || d.id.startsWith('miniSpec-');
-    const wantAuto = !isDemo && !params.has('dilemma') && !busy
-      && ((isBuild && buildAutoShownFor !== d.id)
-        || (!meta.dilemmaAutoShown && resolved === 0));
-    if (wantAuto) {
-      meta.dilemmaAutoShown = true;
-      if (isBuild) buildAutoShownFor = d.id;
-      dilemmaPillFor = d.id;
-      hud.hideDilemmaPill();
-      persist();
-      void openDilemma(d.id);
-      return;
+    const autoEligible = !isDemo && !params.has('dilemma')
+      && ((d.id === 'catTrait' || d.id === 'miniSpec-milkSaucer')
+        ? buildAutoShownFor !== buildKey(d.id)
+        : !isBuild && !meta.dilemmaAutoShown && resolved === 0);
+    if (autoEligible && !busy) {
+      const wait = autoCardWaitMs();
+      if (wait <= 0) {
+        meta.dilemmaAutoShown = true;
+        dilemmaPillFor = d.id;
+        hud.hideDilemmaPill();
+        persist();
+        void openDilemma(d.id, true);
+        return;
+      }
+      scheduleCardRetry(wait); // 排队延后，到点自动弹
+    } else if (autoEligible && busy) {
+      // 前面有卡/派对：节流到期或 3 秒后重试，不靠 15 秒轮询
+      scheduleCardRetry(Math.max(autoCardWaitMs(), 3000));
     }
     if (dilemmaPillFor === d.id) return;
     dilemmaPillFor = d.id;
-    hud.showDilemmaPill(() => { void openDilemma(d.id); });
+    // 构筑卡药丸写明是哪张(如「意式咖啡台 · 10级小专精」)，红点+脉冲引点
+    const label = isBuild
+      ? `✨ ${d.title}${meta.lang === 'zh' ? ' · 点开看看' : ' · tap to decide'}`
+      : undefined;
+    hud.showDilemmaPill(() => { void openDilemma(d.id); }, label);
   }
-  async function openDilemma(id: string): Promise<void> {
+  async function openDilemma(id: string, auto = false): Promise<void> {
     const d = readDilemma();
     if (!d || d.id !== id) { dilemmaPillFor = ''; return; }
-    if (d.id === 'catTrait' || d.id.startsWith('miniSpec-')) buildAutoShownFor = d.id;
+    if (d.id === 'catTrait' || d.id.startsWith('miniSpec-')) buildAutoShownFor = buildKey(d.id);
     const pick = await hud.showChoices({
-      icon: d.icon, title: d.title, body: d.body, options: d.options, dilemma: true,
+      icon: d.icon, title: d.title, body: d.body, options: d.options, dilemma: true, auto,
     });
     dilemmaPillFor = '';
     if (pick === '__later__') { dilemmaSnoozedUntil = Date.now() + 120000; return; }
@@ -447,11 +514,16 @@ async function boot(): Promise<void> {
       sfx('error'); hud.toast(t('toast.cantAfford'), true);
       dilemmaSnoozedUntil = Date.now() + 30000;
     }
+    void processChoices(); // 队列下一张排到没有(节流门把关，不会连弹)
   }
 
   async function processChoices(): Promise<void> {
     maybeDilemmaPill();
-    if (choosing || isDemo || Date.now() < choicesSnoozedUntil) return;
+    if (choosing || isDemo) return;
+    if (Date.now() < choicesSnoozedUntil) {
+      scheduleCardRetry(choicesSnoozedUntil - Date.now());
+      return;
+    }
     choosing = true;
     try {
       for (;;) {
@@ -460,9 +532,19 @@ async function boot(): Promise<void> {
           continue;
         }
         const v = gv();
+        const pending = v.pendingSpecs[0];
+        // 首局时序：早期路线二选一等雇到第一只猫再弹——首分钟只做一件事
+        // （点顾客攒雇猫钱），不被弹窗打断连点/大单倒计时。
+        const pathWaitingManager = pending?.kind === 'path'
+          && !v.stations.some((s) => s.manager);
+        if (!v.talentOffer.length && (!pending || pathWaitingManager)) break;
+        // 全局节流队列：路线/大专精/天赋都排队延后不丢弃(≥40 秒间隔、
+        // 派对中不弹、首局 ≥75 秒)，到期主动重试。
+        const wait = autoCardWaitMs();
+        if (wait > 0) { scheduleCardRetry(wait); break; }
         if (v.talentOffer.length) {
           const pick = await hud.showChoices({
-            icon: '🌟', title: t('talent.title'), body: t('talent.body'),
+            icon: '🌟', title: t('talent.title'), body: t('talent.body'), auto: true,
             options: v.talentOffer.map((o) => ({
               id: o.id,
               icon: TALENT_ICONS[o.id] ?? '🌟',
@@ -480,14 +562,10 @@ async function boot(): Promise<void> {
           }
           continue;
         }
-        const pending = v.pendingSpecs[0];
-        // 首局时序：早期路线二选一等雇到第一只猫再弹——首分钟只做一件事
-        // （点顾客攒雇猫钱），不被弹窗打断连点/大单倒计时。
-        if (pending?.kind === 'path'
-          && !v.stations.some((s) => s.manager)) break;
-        if (pending) {
+        if (pending && !pathWaitingManager) {
           const stationName = t(`station.${pending.stationId}.name`);
           const pick = await hud.showChoices({
+            auto: true,
             icon: pending.kind === 'path' ? '✨' : STATION_VISUAL[pending.stationId].emoji,
             title: pending.kind === 'path'
               ? t('path.title') : t('spec.titleFor', { station: stationName }),
@@ -510,7 +588,11 @@ async function boot(): Promise<void> {
         }
         break;
       }
-    } finally { choosing = false; }
+    } finally {
+      choosing = false;
+      // 本轮卡处理完立刻看构筑/抉择卡排到没有(节流门会拦住太密的)
+      maybeDilemmaPill();
+    }
   }
 
   hud = new Hud(t, {
@@ -782,7 +864,9 @@ async function boot(): Promise<void> {
     new Phaser.Game({
       type: Phaser.CANVAS, parent: 'game', width: 960, height: 720, // 2D 场景，Canvas 渲染更稳
       backgroundColor: '#f7e3c3',
-      scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
+      // autoCenter 必须关：hud.layoutOverlays 自己锚定画布 left/top，
+      // Phaser 再加 margin-left 会双倍偏移（1920 实测画布 x 126↔251 闪跳）。
+      scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.NO_CENTER },
       scene: [CafeScene], fps: { target: 60 }, render: { antialias: true },
     });
   };

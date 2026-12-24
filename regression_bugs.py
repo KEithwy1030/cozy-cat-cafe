@@ -261,7 +261,10 @@ try:
 
         # ============ P1-9/10/11 文案与弹窗信息 ============
         ctx, page = fresh_page(browser)
-        seed(page, """st.coins=5000000; st.runLifetime=4000000; st.stars=3;
+        # timeSec=200: 卡密度轮首卡≥75秒, 专精卡在新档时序下排队延后;
+        # 本节测的是成熟存档专精弹窗文案, 按新设计同步成熟时序(非游戏bug)。
+        seed(page, """st.coins=5000000; st.runLifetime=4000000; st.stars=3; st.timeSec=200;
+            st.partyUntilSec=0; st.rushUntilSec=0; st.nextEventAtSec=100000;
             st.stations.milkSaucer.owned=25; st.stations.milkSaucer.manager=true;
             st.talents={vipFeast:1,heavyPaws:1}; st.earlyPath='goldenClaw'; s.meta.storyShown=5;""")
         reload(page, 2200)

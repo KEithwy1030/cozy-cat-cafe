@@ -630,7 +630,7 @@ const DICT: Record<string, Entry> = {
   // ---------- 每日回访（B 路：每日任务 + 7 天连访链，daily.ts） ----------
   'daily.pill': ['Daily', '每日'],
   'daily.title': ['Daily Rewards', '每日奖励'],
-  'daily.subtitle': ['New tasks every day at midnight — come back tomorrow!', '每天零点刷新新任务，明天记得回来！'],
+  'daily.subtitle': ['Rewards grow with your auto income — new tasks daily at midnight!', '奖励随你的自动收入成长，每天零点刷新新任务，明天记得回来！'],
   'daily.tasksTitle': ["Today's tasks", '今日任务'],
   'daily.task.serve': ['Serve {n} customers in line', '招呼 {n} 位排队顾客'],
   'daily.task.earn': ['Earn {n} coins today', '今天赚到 {n} 金币'],

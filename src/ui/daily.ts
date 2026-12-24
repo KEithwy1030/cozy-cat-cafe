@@ -7,6 +7,12 @@
 // 上次那天、已领的不重置；时钟前跳会把未来日期的任务/连访奖提前烧掉，
 // 真到那天无奖可领（自损式防刷，纯客户端能做到的上限）。连访领取按
 // 日期集合去重，同一天永远只能领一次。
+// 奖励量级（2026-12-25 B 路）：金额不进账本冻结，按领取当下常态自动收入
+// 的「秒数」实时算（任务 45 秒/宝箱 150 秒/连访 60→240 秒），面板开着时
+// 每轮轮询刷新显示，领取按当前显示值到账——显示多少到账多少。旧口径在
+// 账本生成时冻结，新档速率为 0 只剩地板价（连访 +23），对 5 分钟终局
+// 自动 1.38K/秒等于没给，明日钩子立不住，故改实时；防跳节奏靠前沿价
+// 上限（见 rewardFor），不靠冻结小额。
 import { t, onLangChange } from './i18n';
 import type { GameView } from './simAdapter';
 
@@ -23,7 +29,9 @@ export interface DailyHost {
 
 type TaskType = 'serve' | 'earn' | 'buy' | 'hire' | 'upgrade' | 'party';
 interface DailyTask {
-  type: TaskType; target: number; progress: number; reward: number; claimed: boolean;
+  type: TaskType; target: number; progress: number;
+  /** 旧账本兼容字段：金额已改实时算，此字段不再读也不再写真实值。 */
+  reward: number; claimed: boolean;
 }
 interface Ledger {
   v: 1;
@@ -37,18 +45,31 @@ interface Ledger {
   visitDay: string;       // 连访：上次访问日期
   streak: number;
   streakClaimedDays: string[]; // 已领连访奖的日期集合（去重防刷）
-  streakReward?: number; // 当天连访奖金额（生成时冻结，同任务奖励口径）
+  /** 旧账本兼容字段：连访奖已改实时算，不再读。 */
+  streakReward?: number;
 }
 const KEY = 'cozy-cat-cafe:daily-v1';
 const TASK_ICON: Record<TaskType, string> = {
   serve: '🐱', earn: '🪙', buy: '🏪', hire: '🐾', upgrade: '⬆️', party: '🎉',
 };
-// 奖励 = 常态收入的秒数（随进度自动缩放），再叠档位地板价。
-const TASK_SEC: Record<TaskType, number> = {
-  serve: 180, earn: 180, buy: 300, hire: 420, upgrade: 300, party: 240,
-};
-const CHAIN_SEC = [120, 180, 240, 300, 420, 600, 900]; // 7 天递增，第 7 天大奖
-const TIER_FLOOR = [35, 250, 2500, 25000];
+// 奖励 = 常态自动收入的秒数（领取时实时算，随进度自动缩放）：
+// 单任务 45 秒、三条全完成宝箱 150 秒、连访 7 天 60→240 秒递增。
+// 全天合计（3 任务+宝箱+连访第 1 天）≈345 秒收入，是明日回访的钩子量级。
+const TASK_SEC = 45;
+const CHEST_SEC = 150;
+const CHAIN_SEC = [60, 90, 120, 150, 180, 210, 240];
+// 地板价：每秒数至少 1.5 金——新档速率为 0 时任务奖 68（够买 3 级奶碟
+// 或大半个意式站）、宝箱 230、连访 90 起，不再是 +23 的象征性金额。
+const FLOOR_PER_SEC = 1.5;
+// 上限：单笔 ≤ 前沿价 × 秒数/15（任务 ≤3 倍、宝箱 ≤10 倍、连访 ≤4–16 倍
+// 下一座未开站点的价格）。前沿价是节奏单位：正常推进时秒数收入本就约
+// 等于这个量级（盲测 5 分钟速率 1.38K/秒、下一站抹茶 20K，45 秒≈62K
+// ≈3.1 倍前沿价，上限只轻微削顶）；只有速率被临时倍率/声望乘数抬高、
+// 而站点前沿还停在早期时上限才真正绑定，防一笔奖跳过整段开站节奏
+// （上一轮连访按 120 秒实时算在新档 2 分钟领 +2.0K 即此类）。
+// 不用「累计总收入比例」做上限：快跑玩家累计/速率仅约 150 秒，比例
+// 上限会在钩子最该发力的中后期把奖励压回象征性金额。
+const CAP_FRONTIER_DIV = 15;
 
 const dayKey = (d = new Date()): string =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -100,10 +121,21 @@ export function mountDaily(host: DailyHost): void {
     if (v.totalEarned < 5_000_000) return 2;
     return 3;
   };
+  /** 节奏前沿价：下一座未开站点的开站价；全开后取最便宜的未雇店长价，
+   *  店长也全雇后取最便宜的下一级站点价。 */
+  const frontierPrice = (v: GameView): number => {
+    const unopened = v.stations.find((s) => s.level === 0);
+    if (unopened) return unopened.cost;
+    const unhired = v.stations.filter((s) => !s.manager).map((s) => s.managerCost);
+    if (unhired.length) return Math.min(...unhired);
+    return Math.min(...v.stations.map((s) => s.cost));
+  };
+  /** sec 秒常态自动收入，地板价保底、前沿价上限防跳节奏（理由见常量处）。
+   *  perSecondCalm 不含派对 ×3 等临时倍率，掐派对时机领奖刷不出尖峰。 */
   const rewardFor = (sec: number, v: GameView): number => {
-    const tier = tierOf(v);
-    const raw = Math.max(v.perSecondCalm * sec, TIER_FLOOR[tier]! * (sec / 180));
-    return nice(Math.min(raw, v.perSecondCalm * 1200 + TIER_FLOOR[tier]! * 4));
+    const floor = sec * FLOOR_PER_SEC;
+    const cap = Math.max(floor, (frontierPrice(v) * sec) / CAP_FRONTIER_DIV);
+    return nice(Math.min(Math.max(sec * v.perSecondCalm, floor), cap));
   };
 
   function genTasks(day: string, v: GameView): DailyTask[] {
@@ -130,7 +162,7 @@ export function mountDaily(host: DailyHost): void {
     };
     return [easy, action, third].map((type) => ({
       type, target: target(type), progress: 0,
-      reward: rewardFor(TASK_SEC[type], v), claimed: false,
+      reward: 0, claimed: false, // 金额领取时实时算，不冻结进账本
     }));
   }
 
@@ -139,9 +171,6 @@ export function mountDaily(host: DailyHost): void {
       v: 1, day, maxDay: day, tasks: genTasks(day, v), allClaimed: false,
       baseClicks: v.clicks, baseEarned: v.totalEarned, prev: counters(v),
       visitDay: day, streak: Math.max(1, streak), streakClaimedDays: [],
-      // 连访奖与任务奖同口径在账本生成时冻结：按领取时实时速率算，
-      // 新档玩 2 分钟再领能拿 +2K（任务奖才 35–58），直接跳过开站节奏。
-      streakReward: rewardFor(CHAIN_SEC[(Math.max(1, streak) - 1) % 7]!, v),
     };
   }
   function load(): Ledger | null {
@@ -184,7 +213,6 @@ export function mountDaily(host: DailyHost): void {
     ledger.baseEarned = v.totalEarned;
     ledger.prev = counters(v);
     ledger.streakClaimedDays = ledger.streakClaimedDays.filter((d) => d > shiftDay(eff, -90));
-    ledger.streakReward = rewardFor(CHAIN_SEC[(ledger.streak - 1) % 7]!, v);
     save(true);
     return true;
   }
@@ -268,21 +296,28 @@ export function mountDaily(host: DailyHost): void {
   function taskName(x: DailyTask): string {
     return t(`daily.task.${x.type}`, { n: fmt(x.target) });
   }
+  // 面板当前显示的金额快照：领取按显示值到账，显示多少到账多少；
+  // 面板开着时每轮轮询按实时速率刷新（见 refreshPanelProgress）。
+  let shown = { tasks: [0, 0, 0], chest: 0, streak: 0 };
+  const computeShown = (v: GameView): typeof shown => ({
+    tasks: ledger.tasks.map(() => rewardFor(TASK_SEC, v)),
+    chest: rewardFor(CHEST_SEC, v),
+    streak: rewardFor(CHAIN_SEC[cycleDay() - 1]!, v),
+  });
   function renderPanel(): void {
     const v = host.view();
     const cd = cycleDay();
     const allDone = ledger.tasks.every((x) => x.progress >= x.target);
-    const allReward = nice(ledger.tasks.reduce((n, x) => n + x.reward, 0) * 0.5);
-    // 链上预估按今日冻结奖等比缩放：按实时速率算会显示 ≈8K、领取却 +23，
-    // 数字对不上比没有预估更伤信任（盲测截图实测）。
-    const chainEst = (sec: number): number => ledger.streakReward
-      ? nice(ledger.streakReward * sec / CHAIN_SEC[cd - 1]!) : rewardFor(sec, v);
+    shown = computeShown(v);
+    // 未来天数是按当前速率的预估（标 ≈）；今天这一格与领取按钮同值，
+    // 不标 ≈，点下去到账的就是这个数。
     const chain = CHAIN_SEC.map((sec, i) => {
       const d = i + 1;
       const got = d < cd || (d === cd && !streakClaimable());
+      const amt = d === cd ? fmt(shown.streak) : `≈${fmt(rewardFor(sec, v))}`;
       return `<div class="d-day${d === cd ? ' today' : ''}${got ? ' got' : ''}">
         <div class="d-dn">${t('daily.dayN', { n: d })}</div>
-        <div class="d-dr">${got ? '✓' : `≈${fmt(chainEst(sec))}`}</div></div>`;
+        <div class="d-dr" id="daily-chain-${i}">${got ? '✓' : amt}</div></div>`;
     }).join('');
     overlay.innerHTML = `<div class="daily-modal" role="dialog" aria-label="${t('daily.title')}">
       <h2>📅 ${t('daily.title')}</h2>
@@ -298,35 +333,64 @@ export function mountDaily(host: DailyHost): void {
         </div>
         <button type="button" class="d-claim${x.claimed ? ' done' : ''}" id="daily-claim-${i}"
           data-action="task" data-i="${i}" ${x.claimed || x.progress < x.target ? 'disabled' : ''}>
-          ${x.claimed ? `✓ ${t('daily.claimed')}` : `+${fmt(x.reward)} 🪙`}</button>
+          ${x.claimed ? `✓ ${t('daily.claimed')}` : `+${fmt(shown.tasks[i]!)} 🪙`}</button>
       </div>`).join('')}
       <button type="button" class="d-claim d-wide${ledger.allClaimed ? ' done' : ''}" data-action="all"
-        ${!allDone || ledger.allClaimed ? 'disabled' : ''}>
-        ${ledger.allClaimed ? `✓ ${t('daily.allDone')}` : `🎁 ${t('daily.allBonus', { n: fmt(allReward) })}`}</button>
+        id="daily-chest" ${!allDone || ledger.allClaimed ? 'disabled' : ''}>
+        ${ledger.allClaimed ? `✓ ${t('daily.allDone')}` : `🎁 ${t('daily.allBonus', { n: fmt(shown.chest) })}`}</button>
       <div class="daily-sec">🔥 ${t('daily.streakTitle', { n: ledger.streak })}</div>
       <div class="d-chain">${chain}</div>
       <button type="button" class="d-claim d-wide${streakClaimable() ? '' : ' done'}" data-action="streak"
-        ${streakClaimable() ? '' : 'disabled'}>
+        id="daily-streak" ${streakClaimable() ? '' : 'disabled'}>
         ${streakClaimable()
-          ? `🔥 ${t('daily.streakClaim', { n: cd, reward: fmt(ledger.streakReward ?? rewardFor(CHAIN_SEC[cd - 1]!, v)) })}`
+          ? `🔥 ${t('daily.streakClaim', { n: cd, reward: fmt(shown.streak) })}`
           : `✓ ${t('daily.streakDone')}`}</button>
-      <div class="daily-tomorrow">${t('daily.tomorrow', {
-        n: (cd % 7) + 1, reward: fmt(chainEst(CHAIN_SEC[cd % 7]!)),
+      <div class="daily-tomorrow" id="daily-tomorrow">${t('daily.tomorrow', {
+        n: (cd % 7) + 1, reward: fmt(rewardFor(CHAIN_SEC[cd % 7]!, v)),
       })}</div>
       <button type="button" class="ghost-btn" data-action="close" style="width:100%">${t('daily.close')}</button>
     </div>`;
   }
-  /** 面板开着时只刷进度条/数字/按钮可用态，不重建 DOM（防点按被吞）。 */
+  /** 面板开着时只刷进度条/数字/按钮可用态与金额，不重建 DOM（防点按被吞）。
+   *  金额按实时速率重算并同步 shown 快照，显示与到账永远同值。 */
   function refreshPanelProgress(): void {
     if (!overlay.classList.contains('on')) return;
+    const v = host.view();
+    const cd = cycleDay();
+    shown = computeShown(v);
     ledger.tasks.forEach((x, i) => {
       const prog = document.getElementById(`daily-prog-${i}`);
       const bar = document.getElementById(`daily-bar-${i}`);
       const btn = document.getElementById(`daily-claim-${i}`) as HTMLButtonElement | null;
       if (prog) prog.textContent = `${fmt(Math.min(x.progress, x.target))} / ${fmt(x.target)}`;
       if (bar) bar.style.width = `${Math.min(100, (x.progress / x.target) * 100)}%`;
-      if (btn && !x.claimed) btn.disabled = x.progress < x.target;
+      if (btn && !x.claimed) {
+        btn.disabled = x.progress < x.target;
+        btn.textContent = `+${fmt(shown.tasks[i]!)} 🪙`;
+      }
     });
+    const chest = document.getElementById('daily-chest') as HTMLButtonElement | null;
+    if (chest && !ledger.allClaimed) {
+      chest.disabled = !ledger.tasks.every((x) => x.progress >= x.target);
+      chest.textContent = `🎁 ${t('daily.allBonus', { n: fmt(shown.chest) })}`;
+    }
+    const streakBtn = document.getElementById('daily-streak') as HTMLButtonElement | null;
+    if (streakBtn && streakClaimable()) {
+      streakBtn.textContent = `🔥 ${t('daily.streakClaim', { n: cd, reward: fmt(shown.streak) })}`;
+    }
+    CHAIN_SEC.forEach((sec, i) => {
+      const cell = document.getElementById(`daily-chain-${i}`);
+      if (!cell) return;
+      const d = i + 1;
+      const got = d < cd || (d === cd && !streakClaimable());
+      if (!got) cell.textContent = d === cd ? fmt(shown.streak) : `≈${fmt(rewardFor(sec, v))}`;
+    });
+    const tomorrow = document.getElementById('daily-tomorrow');
+    if (tomorrow) {
+      tomorrow.textContent = t('daily.tomorrow', {
+        n: (cd % 7) + 1, reward: fmt(rewardFor(CHAIN_SEC[cd % 7]!, v)),
+      });
+    }
   }
 
   function grant(amount: number): void {
@@ -342,19 +406,22 @@ export function mountDaily(host: DailyHost): void {
     if (!btn || btn.disabled) return;
     const act = btn.dataset.action;
     if (act === 'close') { overlay.classList.remove('on'); return; }
+    // 领取按面板当前显示值到账（shown 快照，轮询实时刷新），不重算——
+    // 重算与显示之间隔着一次速率变化就会出现显示≠到账。
     if (act === 'task') {
-      const x = ledger.tasks[Number(btn.dataset.i)]!;
+      const i = Number(btn.dataset.i);
+      const x = ledger.tasks[i]!;
       if (x.claimed || x.progress < x.target) return;
       x.claimed = true; save(true);
-      grant(x.reward);
+      grant(shown.tasks[i]!);
     } else if (act === 'all') {
       if (ledger.allClaimed || !ledger.tasks.every((x) => x.progress >= x.target)) return;
       ledger.allClaimed = true; save(true);
-      grant(nice(ledger.tasks.reduce((n, x) => n + x.reward, 0) * 0.5));
+      grant(shown.chest);
     } else if (act === 'streak') {
       if (!streakClaimable()) return;
       ledger.streakClaimedDays.push(ledger.day); save(true);
-      grant(ledger.streakReward ?? rewardFor(CHAIN_SEC[cycleDay() - 1]!, host.view()));
+      grant(shown.streak);
     } else return;
     renderPill();
     renderPanel();
@@ -389,7 +456,8 @@ export function mountDaily(host: DailyHost): void {
       if (x.progress !== before) changed = true;
     }
     ledger.prev = c;
-    if (changed) { save(); renderPill(); refreshPanelProgress(); }
+    if (changed) { save(); renderPill(); }
+    refreshPanelProgress(); // 面板开着时金额随速率实时刷新（关着时内部早退）
   }
   renderPill();
   window.setInterval(poll, 700);
