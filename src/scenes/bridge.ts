@@ -5,6 +5,10 @@ export type FxEvent =
   | { type: 'hire'; stationId: string }
   | { type: 'rush'; on: boolean }
   | { type: 'prestige' }
+  // 中后期大时刻（HUD 拿到确切数字后发）：prestige 带星星增量/总量，
+  // choice=专精选定/天赋选定，dilemma=抉择生效。只做演出，不带经济结算。
+  | { type: 'grand'; kind: 'prestige'; gain: number; total: number }
+  | { type: 'grand'; kind: 'choice' | 'dilemma'; icon: string; name: string }
   | { type: 'milestone' }
   | { type: 'sync'; owned: string[]; managers: string[] }
   | { type: 'lang' };

@@ -511,7 +511,7 @@ const DICT: Record<string, Entry> = {
   'dilemma.pill': ['✨ A choice is waiting — tap to decide', '✨ 有个抉择等你 — 点开看看'],
   'dilemma.title': ['A choice for the café', '咖啡馆的抉择'],
   'dilemma.later': ['Decide later — it will wait', '稍后再定 — 它会等你'],
-  'dilemma.cost': ['Cost {n}', '代价 {n}'],
+  'dilemma.cost': ['Cost {n} 🪙', '代价 {n} 🪙'],
   'dilemma.gain': ['Gain {n}', '收益 {n}'],
   'dilemma.chosen': ['Done: {name}', '已决定：{name}'],
   'dilemma.demo.title': ['Rainy-day regulars', '雨天的常客'],

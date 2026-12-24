@@ -474,24 +474,31 @@ export function playSfx(name: SfxName | string): void {
       noise(0.14, 0.03, 'bandpass', 2600, 0.02, 'sfx', 0.6);
       tone({ type: 'triangle', from: midiHz(60), dur: 0.35, gain: 0.05, delay: 0.05, jitter: 0.004, verb: 0.4 });
       break;
-    case 'hire':
-      meow(0, 0.15);
+    case 'hire': // 大时刻 tier2：猫叫+铃铛+上行琶音+金币洒落
+      meow(0, 0.16);
       tone({ from: midiHz(91), dur: 0.5, gain: 0.05, delay: 0.18, jitter: 0.006, verb: 0.6 }); // 项圈铃铛
       tone({ from: midiHz(96), dur: 0.45, gain: 0.035, delay: 0.3, jitter: 0.006, verb: 0.6 });
+      [72, 76, 79, 84].forEach((m, i) => rhodesLike(m, 0.12 + i * 0.09, 0.075));
+      for (let i = 0; i < 6; i++) coinNote(84 + PENTA[i % 5], 0.35 + i * 0.07, 0.06);
       break;
     case 'cat':
       meow(0, 0.13);
       if (Math.random() < 0.3) meow(rand(0.45, 0.7), 0.09);
       break;
-    case 'event': // 店门风铃：两音 + 洒落
+    case 'event': // 派对/大单（tier2）：暖和弦 swell 打底 + 店门风铃两音 + 洒落
+      [60, 64, 67].forEach((m, i) => {
+        tone({ type: 'triangle', from: midiHz(m), dur: 1.6, gain: 0.04, delay: i * 0.07, attack: 0.22, jitter: 0.003, lowpass: 1800, verb: 0.8 });
+      });
       tone({ from: midiHz(88), dur: 0.7, gain: 0.07, jitter: 0.005, verb: 0.7, echo: 0.2 });
       tone({ from: midiHz(84), dur: 0.8, gain: 0.06, delay: 0.16, jitter: 0.005, verb: 0.7, echo: 0.2 });
       for (let i = 0; i < 4; i++) {
         tone({ from: midiHz(91 + PENTA[i]), dur: 0.4, gain: 0.025, delay: 0.3 + i * rand(0.06, 0.11), jitter: 0.008, verb: 0.8, pan: rand(-0.5, 0.5) });
       }
       break;
-    case 'prestige': { // 星星雨：高音琶音雨 + 暖和弦 swell
-      for (let i = 0; i < 26; i++) {
+    case 'prestige': { // 大时刻 tier3（最重）：低音 swell 打底 + 星星雨 + 金币雨 + 猫合唱
+      tone({ type: 'triangle', from: midiHz(41), dur: 2.6, gain: 0.09, attack: 0.25, jitter: 0.002, lowpass: 900, verb: 0.8 });
+      tone({ type: 'sine', from: midiHz(53), dur: 2.4, gain: 0.06, attack: 0.3, jitter: 0.002, verb: 0.8 });
+      for (let i = 0; i < 40; i++) {
         const m = 84 + PENTA[Math.floor(Math.random() * PENTA.length)] + (Math.random() < 0.3 ? 12 : 0);
         tone({
           from: midiHz(m), dur: rand(0.5, 1.1), gain: rand(0.02, 0.05),
@@ -499,10 +506,11 @@ export function playSfx(name: SfxName | string): void {
           verb: 0.9, echo: 0.25, pan: rand(-0.7, 0.7),
         });
       }
-      [53, 57, 60, 64].forEach((m, i) => {
-        tone({ type: 'triangle', from: midiHz(m), dur: 2.2, gain: 0.045, delay: i * 0.09, attack: 0.35, jitter: 0.003, lowpass: 1600, verb: 0.8 });
+      [53, 57, 60, 64, 67, 72].forEach((m, i) => {
+        tone({ type: 'triangle', from: midiHz(m), dur: 2.4, gain: 0.05, delay: i * 0.1, attack: 0.35, jitter: 0.003, lowpass: 1600, verb: 0.8 });
       });
-      meow(0.55, 0.08);
+      for (let i = 0; i < 10; i++) coinNote(79 + PENTA[i % PENTA.length], 0.5 + i * 0.09, 0.055);
+      meow(0.55, 0.09); meow(0.95, 0.07); meow(1.35, 0.06);
       break;
     }
     case 'achievement':
@@ -511,8 +519,13 @@ export function playSfx(name: SfxName | string): void {
         tone({ from: midiHz(m) * 2.76, dur: 0.25, gain: 0.012, delay: i * 0.09, jitter: 0.01 });
       });
       break;
-    case 'upgrade':
-      [69, 76, 81].forEach((m, i) => rhodesLike(m, i * 0.07, 0.09));
+    case 'upgrade': // 专精选定/抉择生效（tier2）：上行号角感琶音 + 落点和弦
+      [69, 76, 81, 88].forEach((m, i) => rhodesLike(m, i * 0.08, 0.095));
+      [76, 81, 88].forEach((m) => tone({
+        type: 'triangle', from: midiHz(m), dur: 1.1, gain: 0.04, delay: 0.36,
+        attack: 0.06, jitter: 0.003, lowpass: 2200, verb: 0.7,
+      }));
+      coinNote(93, 0.42, 0.07);
       break;
     case 'unlock':
       [65, 72, 77, 84].forEach((m, i) => rhodesLike(m, i * 0.11, 0.08));

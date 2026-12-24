@@ -59,6 +59,10 @@ export class CafeScene extends Phaser.Scene {
   private prevManagers = 0;
   private lastCelebrateAt = 0;
   private celebrateBox: Phaser.GameObjects.Container | null = null;
+  private grandBox: Phaser.GameObjects.Container | null = null;
+  private lastGrandAt = 0;
+  private grandSkip: (() => void) | null = null;
+  private partyClimaxTimer: Phaser.Time.TimerEvent | null = null;
   private rushOverlay!: Phaser.GameObjects.Rectangle;
   private miniRushOverlay!: Phaser.GameObjects.Rectangle;
   private owner!: Phaser.GameObjects.Container;
@@ -104,13 +108,34 @@ export class CafeScene extends Phaser.Scene {
   constructor() { super('cafe'); }
 
   preload(): void {
+    // 首载减负(C路): 只等首屏必需图(背景/店长/图标/首站), 其余站点与店员图
+    // 在 create 后后台补载(见 loadDeferredTextures), 不挡顾客进店与首点。
     this.load.image('bg', ASSET_PATHS.bg);
     this.load.image('cat-owner', ASSET_PATHS.catOwner);
-    for (let i = 1; i <= 4; i++) this.load.image(`cat-manager-${i}`, ASSET_PATHS.catManager(i - 1));
-    for (const id of STATION_IDS) this.load.image(`station-${id}`, ASSET_PATHS.station(id));
+    this.load.image('station-milk', ASSET_PATHS.station('milk'));
     this.load.image('icon-coin', ASSET_PATHS.coin);
     this.load.image('icon-star', ASSET_PATHS.star);
     this.load.on('loaderror', () => { /* 缺图走占位生成 */ });
+  }
+
+  /** 后台补载非首屏纹理; 到货后把占位图换成真图并重排站点。 */
+  private loadDeferredTextures(): void {
+    for (let i = 1; i <= 4; i++) this.load.image(`cat-manager-${i}`, ASSET_PATHS.catManager(i - 1));
+    for (const id of STATION_IDS) {
+      if (id !== 'milk') this.load.image(`station-${id}`, ASSET_PATHS.station(id));
+    }
+    this.load.once(Phaser.Loader.Events.COMPLETE, () => {
+      for (const [id, parts] of this.stationParts) {
+        const key = `station-${id}`;
+        if (parts.img.texture.key !== key && this.textures.exists(key)
+          && this.textures.get(key).key !== '__MISSING') {
+          parts.img.setTexture(key);
+          parts.level = -1; // 强制 drawStation 按真图尺寸重排
+        }
+      }
+      this.layoutStations();
+    });
+    this.load.start();
   }
 
   create(): void {
@@ -149,6 +174,7 @@ export class CafeScene extends Phaser.Scene {
     this.makeAmbient();
     this.makeOwner();
     this.layoutStations();
+    this.loadDeferredTextures();
 
     // combo 显示（画面中央偏上，避开左上广告按钮与右上事件倒计时）
     this.comboTxt = this.add.text(W / 2, COMBO_Y, '', {
@@ -215,6 +241,7 @@ export class CafeScene extends Phaser.Scene {
     this.offFx = fx.on((e) => this.onFx(e));
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       this.offFx?.();
+      if (this.grandSkip) document.removeEventListener('pointerdown', this.grandSkip, true);
       document.removeEventListener('pointerdown', this.onPointerDown, true);
       this.pillObserver?.disconnect();
       this.flyObserver?.disconnect();
@@ -687,6 +714,130 @@ export class CafeScene extends Phaser.Scene {
     this.ownerWave();
   }
 
+  // ---------- 中后期大时刻：全屏级演出（不挡操作、可跳过） ----------
+  // tier2=雇经理/专精/抉择/派对，tier3=prestige 重开。全部是非交互
+  // 对象：点按判定照常穿过；演出出现 350ms 后任意一次点按即跳过横幅
+  // （那次点按本身仍正常结算，不吃操作）。震屏尊重减动效设置。
+  private reducedMotion(): boolean {
+    try { return window.matchMedia('(prefers-reduced-motion: reduce)').matches; }
+    catch { return false; }
+  }
+
+  /** 全屏粒子+闪光+震屏+冲击波环（无横幅版，雇经理时与 HUD 横幅叠加用）。 */
+  private grandBurst(tier: 2 | 3, cx = W / 2, cy = H * 0.42): void {
+    const flash = this.add.rectangle(W / 2, H / 2, W, H, 0xffe2a0, tier === 3 ? 0.3 : 0.18)
+      .setDepth(68);
+    this.tweens.add({ targets: flash, alpha: 0, duration: 650, onComplete: () => flash.destroy() });
+    if (!this.reducedMotion()) {
+      this.cameras.main.shake(tier === 3 ? 420 : 260, tier === 3 ? 0.009 : 0.005);
+    }
+    for (let i = 0; i < 2; i++) {
+      const ring = this.add.graphics().setDepth(67).setPosition(cx, cy);
+      ring.lineStyle(7 - i * 2, i ? 0xfff3d6 : 0xf5c542, 0.85);
+      ring.strokeCircle(0, 0, 70);
+      ring.setScale(0.25).setAlpha(0.9);
+      this.tweens.add({
+        targets: ring, scale: tier === 3 ? 10 : 7.5, alpha: 0,
+        duration: 780 + i * 220, delay: i * 130, ease: 'Quad.easeOut',
+        onComplete: () => ring.destroy(),
+      });
+    }
+    // 五点齐爆：粒子铺满全屏宽度，不只在横幅底下热闹
+    for (let i = 0; i < 5; i++) {
+      this.time.delayedCall(i * 130, () => {
+        const x = W * (0.12 + i * 0.19);
+        this.coinEmitter.explode(tier === 3 ? 26 : 17, x, H * (0.34 + (i % 2) * 0.16));
+        this.sparkEmitter.explode(tier === 3 ? 16 : 10, x, H * 0.3);
+      });
+    }
+    this.confettiEmitter.start();
+    this.coinRainEmitter.start();
+    this.time.delayedCall(tier === 3 ? 2600 : 1700, () => {
+      if (!this.partyOn) { this.confettiEmitter.stop(); this.coinRainEmitter.stop(); }
+    });
+    this.queue.forEach((guest, i) => this.tweens.add({
+      targets: guest.c, y: guest.c.y - 34, duration: 210, delay: i * 40,
+      yoyo: true, ease: 'Quad.easeOut',
+    }));
+    this.ownerWave();
+  }
+
+  private dismissGrand(): void {
+    if (this.grandSkip) {
+      document.removeEventListener('pointerdown', this.grandSkip, true);
+      this.grandSkip = null;
+    }
+    const box = this.grandBox;
+    if (!box) return;
+    this.grandBox = null;
+    this.tweens.killTweensOf(box);
+    this.tweens.add({
+      targets: box, alpha: 0, scale: box.scale * 0.92, duration: 160,
+      onComplete: () => box.destroy(),
+    });
+    if (!this.partyOn) { this.confettiEmitter.stop(); this.coinRainEmitter.stop(); }
+  }
+
+  /** 大横幅 + 大数字滚动：prestige 星星总量、派对倍率都走这里。 */
+  private grandMoment(tier: 2 | 3, title: string, sub: string,
+    big?: { from: number; to: number; prefix?: string; suffix?: string }): void {
+    this.lastCelebrateAt = Date.now();
+    this.lastGrandAt = Date.now();
+    this.celebrateBox?.destroy(); this.celebrateBox = null;
+    this.dismissGrand();
+    this.grandBurst(tier);
+    const bh = big ? 252 : 196;
+    const g = this.add.graphics();
+    g.fillStyle(0xfff8ee, 0.98); g.fillRoundedRect(-390, -bh / 2, 780, bh, 36);
+    g.lineStyle(8, 0xf5c542, 1); g.strokeRoundedRect(-390, -bh / 2, 780, bh, 36);
+    g.lineStyle(3, 0xffe9a8, 0.9); g.strokeRoundedRect(-372, -bh / 2 + 18, 744, bh - 36, 28);
+    const t1 = this.add.text(0, big ? -bh / 2 + 52 : -42, title, {
+      fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '58px', color: '#b5524a',
+      align: 'center', wordWrap: { width: 720 },
+    }).setOrigin(0.5);
+    const parts: Phaser.GameObjects.GameObject[] = [g, t1];
+    if (big) {
+      const bigTxt = this.add.text(0, 14, '', {
+        fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '96px', color: '#c9931a',
+        stroke: '#fff3d6', strokeThickness: 8,
+      }).setOrigin(0.5);
+      parts.push(bigTxt);
+      const counter = { v: big.from };
+      const renderBig = () => {
+        const n = counter.v;
+        bigTxt.setText(`${big.prefix ?? ''}${n >= 1000 ? this.fmtCoins(n) : Math.round(n)}${big.suffix ?? ''}`);
+      };
+      renderBig();
+      this.tweens.add({
+        targets: counter, v: big.to, duration: tier === 3 ? 1400 : 900,
+        ease: 'Cubic.easeOut', onUpdate: renderBig,
+        onComplete: () => {
+          renderBig();
+          this.tweens.add({ targets: bigTxt, scale: 1.14, duration: 150, yoyo: true, ease: 'Back.easeOut' });
+          this.sparkEmitter.explode(22, W / 2, H * 0.36);
+        },
+      });
+    }
+    const t2 = this.add.text(0, bh / 2 - 40, sub, {
+      fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '28px', color: '#8a5a3b',
+      align: 'center', wordWrap: { width: 720 },
+    }).setOrigin(0.5);
+    parts.push(t2);
+    const box = this.add.container(W / 2, H * 0.38, parts).setDepth(72).setScale(0.35).setAlpha(0);
+    this.grandBox = box;
+    this.tweens.add({ targets: box, scale: 1, alpha: 1, duration: 380, ease: 'Back.easeOut' });
+    this.tweens.add({
+      targets: box, alpha: 0, y: H * 0.33, delay: tier === 3 ? 3000 : 2300, duration: 450,
+      onComplete: () => { box.destroy(); if (this.grandBox === box) this.grandBox = null; },
+    });
+    // 可跳过：350ms 后任意点按收起横幅（点按本身照常结算，不拦截）
+    this.time.delayedCall(350, () => {
+      if (this.grandBox !== box) return;
+      this.grandSkip = () => this.dismissGrand();
+      document.addEventListener('pointerdown', this.grandSkip, true);
+    });
+  }
+
   /** 从商店 DOM 读等级与收入（sync 不带等级）：驱动摊位外观、客流、里程碑。 */
   private readDomState(): void {
     const metas = document.querySelectorAll('.station .s-meta');
@@ -947,8 +1098,18 @@ export class CafeScene extends Phaser.Scene {
     this.tweens.add({ targets: this.rushOverlay, alpha: 0.06, duration: 500 }); // 薄暖罩, 不发白
     this.confettiEmitter.start();
     this.coinRainEmitter.start();
-    this.celebrate(t('event.party.name'),
-      t('event.party.desc', { mult, seconds: Math.ceil(leftSec) }));
+    this.grandMoment(2, t('event.party.name'),
+      t('event.party.desc', { mult, seconds: Math.ceil(leftSec) }),
+      { from: 1, to: mult, prefix: '×' });
+    // 派对高潮第二波：剩 5 秒再爆一次，把「快结束快点」顶到台面上
+    this.partyClimaxTimer?.remove(false);
+    if (leftSec > 10) {
+      this.partyClimaxTimer = this.time.delayedCall((leftSec - 5) * 1000, () => {
+        if (!this.partyOn) return;
+        this.grandBurst(2);
+        this.floater(W / 2, 300, this.zh() ? `🎉 最后冲刺 ×${mult}！` : `🎉 Final rush ×${mult}!`, 44, '#ffd75d');
+      });
+    }
     if (b.lastBonus === 'vipCat') {
       this.floater(W / 2, 330, `${t('event.vipCat.title')} +${this.fmtCoins(b.lastBonusCoins)} 🪙`, 32, '#ffd75d');
     } else if (b.lastBonus === 'goldenPaw') {
@@ -1010,6 +1171,8 @@ export class CafeScene extends Phaser.Scene {
 
   private endParty(): void {
     this.partyOn = false;
+    this.partyClimaxTimer?.remove(false);
+    this.partyClimaxTimer = null;
     if (this.partyDecor) {
       const decor = this.partyDecor;
       this.partyDecor = null;
@@ -1429,7 +1592,25 @@ export class CafeScene extends Phaser.Scene {
         break;
       }
       case 'hire': {
-        this.coinEmitter.explode(16, W * 0.2, H * 0.7);
+        // 全屏爆发（横幅与收入大数字在 HUD hireCelebration，不叠双横幅）
+        const c = this.stationSprites.get(e.stationId);
+        this.grandBurst(2, c?.x ?? W / 2, STATION_Y - 40);
+        if (c) this.tweens.add({ targets: c, scale: 1.3, duration: 200, yoyo: true, ease: 'Back.easeOut' });
+        break;
+      }
+      case 'grand': {
+        if (e.kind === 'prestige') {
+          this.grandMoment(3,
+            this.zh() ? '⭐ 声望升级！' : '⭐ Prestige!',
+            this.zh() ? `本轮 +${e.gain} ★ · 永久倍率提升，重新开张 ✨`
+              : `+${e.gain} ★ this run · permanent multiplier up, reopened ✨`,
+            { from: Math.max(0, e.total - e.gain), to: e.total, suffix: ' ★' });
+        } else {
+          this.grandMoment(2, `${e.icon} ${e.name}`,
+            e.kind === 'dilemma'
+              ? (this.zh() ? '抉择生效！路线倍率已更新 🔀' : 'Choice in effect — route multipliers updated 🔀')
+              : (this.zh() ? '已选定生效！接下来每一杯都按新打法赚钱 ✨' : 'Locked in — every cup now earns the new way ✨'));
+        }
         break;
       }
       case 'rush':
@@ -1443,14 +1624,20 @@ export class CafeScene extends Phaser.Scene {
       case 'prestige': {
         const key = this.textures.exists('icon-star') && this.textures.get('icon-star').key !== '__MISSING' ? 'icon-star' : 'star-fallback';
         this.add.particles(0, 0, key, {
-          x: { min: 0, max: W }, y: -20, lifespan: 2600, speedY: { min: 140, max: 300 },
-          speedX: { min: -40, max: 40 }, rotate: { min: 0, max: 360 },
-          scale: { start: 0.9, end: 0.4 }, quantity: 3, frequency: 60, stopAfter: 90,
+          x: { min: 0, max: W }, y: -20, lifespan: 3000, speedY: { min: 140, max: 320 },
+          speedX: { min: -50, max: 50 }, rotate: { min: 0, max: 360 },
+          scale: { start: 1.05, end: 0.45 }, quantity: 5, frequency: 50, stopAfter: 170,
         }).setDepth(60);
-        this.celebrate(
-          this.zh() ? '⭐ 声望升级！' : '⭐ Prestige!',
-          this.zh() ? '重新开张，星星让每一杯都更值钱 ✨' : 'Reopened — stars boost every cup ✨',
-        );
+        // 大横幅+星星大数字由 HUD 在 render 拿到确切增量后发 grand 事件；
+        // 900ms 没等到（渲染暂停等）就兜底出通用横幅，不许大时刻静默。
+        const at = Date.now();
+        this.time.delayedCall(900, () => {
+          if (this.lastGrandAt < at) {
+            this.grandMoment(3,
+              this.zh() ? '⭐ 声望升级！' : '⭐ Prestige!',
+              this.zh() ? '重新开张，星星让每一杯都更值钱 ✨' : 'Reopened — stars boost every cup ✨');
+          }
+        });
         this.prevOwned = 0; this.prevManagers = 0;
         break;
       }

@@ -3,6 +3,7 @@
 import { ASSET_PATHS, STATION_VISUAL } from '../assets';
 import type { GameView } from './simAdapter';
 import { adsAvailable, adsUnlocked } from './ads';
+import { fx } from '../scenes/bridge';
 
 export type TFn = (key: string, vars?: Record<string, string | number>) => string;
 export interface HudCallbacks {
@@ -122,6 +123,9 @@ export class Hud {
     btn: HTMLButtonElement; talentsCard: HTMLElement; sig: string;
   } | null = null;
   private celebratingUntil = 0; // 雇猫演出期间 toast 排队合并，不叠三层
+  private prevManagers = -1; // render 里先于目标/boost 提示侦测雇猫（演出由 main 在 render 后才调）
+  private urgentToasts = new Set<string>();
+  private bannerTimer = 0;
   private dilemmaPill: HTMLButtonElement | null = null;
   private settingsEls: {
     sel: HTMLSelectElement; sound: HTMLButtonElement; music: HTMLButtonElement;
@@ -143,6 +147,8 @@ export class Hud {
   private goalReady = false;
   private glowEl: HTMLElement | null = null;
   private prestigeStarsBase: number | null = null;
+  private prevStars: number | null = null; // 星星增量检测：prestige 大时刻演出触发
+  private lastPrestigeAt = 0; // prestige 大横幅播放中，天赋卡延后弹不许盖住它
   private tutorialDone = new Set<string>(loadTutorialDone());
   // 故事弹窗延迟：记玩家最后一次操作，停手/目标推进后才弹，不打断连点
   private lastInputAt = 0;
@@ -297,10 +303,42 @@ export class Hud {
   /** 每帧/每 tick 刷新数值（只改文本与状态，不重建 DOM）。 */
   render(v: GameView, boost?: BoostState): void {
     const t = this.t;
+    // 雇猫侦测必须在目标完成 toast / 新功能提示之前：main 先 render 后 hireCelebration，
+    // 只靠演出时设 celebratingUntil 会漏掉同帧已弹出的两层（实测三层同屏）。
+    const managers = v.stations.filter((st) => st.manager).length;
+    if (this.prevManagers >= 0 && managers > this.prevManagers && !this.demoMode) {
+      this.celebratingUntil = Date.now() + 3200; // 含淡出，退场后才出下一层
+      const toastEl = $('toast');
+      if (toastEl.classList.contains('on') && toastEl.textContent
+        && !toastEl.textContent.startsWith('🎉')) {
+        this.toastQueue.unshift(toastEl.textContent); // 已在屏的非目标提示退场排队，演出后重出
+      }
+      toastEl.classList.remove('on');
+      if (this.toastShowing) { this.toastShowing = false; this.nextToast(); }
+    }
+    this.prevManagers = managers;
     this.partyLeftSec = v.partyLeftSec ?? 0;
     $('coins').textContent = fmt(v.coins);
     $('rate').textContent = t('hud.perSecond', { n: fmtRate(v.perSecond) });
     $('stars').textContent = fmt(v.stars);
+    // prestige 落账瞬间：把确切增量/总量发给场景做大数字滚动 + 星星药丸弹跳
+    if (this.prevStars !== null && v.stars > this.prevStars && !this.demoMode) {
+      this.lastPrestigeAt = Date.now();
+      this.celebratingUntil = Date.now() + 2600; // toast 也排队，不叠大横幅
+      fx.emit({ type: 'grand', kind: 'prestige', gain: v.stars - this.prevStars, total: v.stars });
+      const pill = document.getElementById('star-pill');
+      if (pill) {
+        if (!document.getElementById('grand-pill-style')) {
+          const st = document.createElement('style');
+          st.id = 'grand-pill-style';
+          st.textContent = '#star-pill.grand-bump{animation:grandBump .7s ease}'
+            + '@keyframes grandBump{30%{transform:scale(1.45) rotate(-3deg)}60%{transform:scale(1.2) rotate(2deg)}}';
+          document.head.append(st);
+        }
+        pill.classList.remove('grand-bump'); void pill.offsetWidth; pill.classList.add('grand-bump');
+      }
+    }
+    this.prevStars = v.stars;
     const starLabel = document.getElementById('star-label');
     if (starLabel) starLabel.style.display = v.stars > 0 ? 'none' : '';
     // boost 两按钮: 生效中/冷却中禁用并显示倒计时, 点击给 toast 解释
@@ -339,11 +377,14 @@ export class Hud {
         if (note) {
           note.textContent = t(ads ? 'ads.unlock.toast' : 'ads.unlock.toastShare');
           // 雇猫演出退场后再露新功能提示，不与横幅叠层
-          const delay = Math.max(0, this.celebratingUntil - Date.now());
-          setTimeout(() => {
+          const showNote = () => {
+            const wait = this.celebrateWait();
+            if (wait > 0) { setTimeout(showNote, wait + 60); return; }
+            if (document.querySelector('#toast.on') || this.toastShowing || this.toastQueue.length) { setTimeout(showNote, 400); return; }
             note.style.display = '';
             setTimeout(() => { note.style.display = 'none'; }, 8000);
-          }, delay);
+          };
+          setTimeout(showNote, Math.max(0, this.celebratingUntil - Date.now()));
         }
       }
       this.adsShown = unlocked;
@@ -365,7 +406,7 @@ export class Hud {
         root.className = 'station';
         root.innerHTML = `
           <button type="button" class="s-ico" style="background:${STATION_VISUAL[s.id].css}">${STATION_VISUAL[s.id].emoji}
-            <img src="${ASSET_PATHS.station(s.id)}" alt="" onerror="this.remove()">
+            <img src="${ASSET_PATHS.station(s.id)}" alt="" loading="lazy" decoding="async" fetchpriority="low" onerror="this.remove()">
             <span class="s-cd"></span></button>
           <div class="s-mid"><div class="s-name"></div><div class="s-desc"></div><div class="s-meta"></div></div>
           <div class="s-btns"><button class="buy-btn"></button><button class="hire-btn"></button></div>`;
@@ -1187,7 +1228,7 @@ export class Hud {
   /** 雇猫翻盘演出：全屏非阻塞横幅 + 自动收入从旧值跳到新值（数字滚动），
    *  速率药丸同步 bump。首雇文案更重；2.6 秒自动退场，不挡点按。 */
   hireCelebration(beforeRate: number, afterRate: number, first: boolean): void {
-    this.celebratingUntil = Date.now() + 2700; // 演出期间 toast 排队，不叠层
+    this.celebratingUntil = Date.now() + 3200; // 演出+淡出期间 toast 排队，不叠层
     document.getElementById('hire-celebrate')?.remove();
     if (!document.getElementById('hire-celebrate-style')) {
       const style = document.createElement('style');
@@ -1199,12 +1240,17 @@ export class Hud {
           animation:hireIn .35s ease}
         #hire-celebrate.out{opacity:0;transition:opacity .45s}
         @keyframes hireIn{from{transform:scale(.92);opacity:0}}
-        #hire-celebrate .hc-cat{font-size:64px;animation:hireBounce .6s ease infinite alternate}
-        @keyframes hireBounce{to{transform:translateY(-12px) rotate(-4deg)}}
-        #hire-celebrate .hc-title{font-size:28px;font-weight:900;color:#5a3a20;background:rgba(255,248,238,.95);border:3px solid #f5c542;border-radius:999px;padding:8px 20px;box-shadow:0 10px 28px rgba(74,50,32,.35)}
-        #hire-celebrate .hc-rate{font-size:22px;font-weight:900;color:#2e7d32;background:rgba(255,248,238,.92);border-radius:999px;padding:4px 16px;
+        #hire-celebrate .hc-cat{font-size:84px;animation:hireBounce .6s ease infinite alternate}
+        @keyframes hireBounce{to{transform:translateY(-14px) rotate(-4deg)}}
+        #hire-celebrate .hc-title{font-size:min(34px,7.2vw);line-height:1.25;font-weight:900;color:#5a3a20;background:rgba(255,248,238,.95);border:4px solid #f5c542;border-radius:999px;padding:10px 26px;box-shadow:0 14px 36px rgba(74,50,32,.4);max-width:92vw}
+        #hire-celebrate .hc-rate{font-size:min(32px,6.8vw);line-height:1.25;font-weight:900;color:#2e7d32;background:rgba(255,248,238,.94);border:3px solid #8aa873;border-radius:999px;padding:6px 22px;max-width:92vw;
           font-variant-numeric:tabular-nums}
-        #hire-celebrate .hc-sub{font-size:15px;font-weight:800;color:#5a3a20;background:rgba(255,248,238,.85);border-radius:999px;padding:3px 14px}`;
+        #hire-celebrate .hc-rate.pop{animation:hireRatePop .45s ease}
+        @keyframes hireRatePop{40%{transform:scale(1.22)}}
+        #hire-celebrate .hc-sub{font-size:16px;font-weight:800;color:#5a3a20;background:rgba(255,248,238,.85);border-radius:999px;padding:3px 14px}
+        #hire-celebrate .hc-confetti{position:absolute;top:-4vh;width:10px;height:16px;border-radius:3px;opacity:.95;animation:hireConfetti linear forwards}
+        @keyframes hireConfetti{to{transform:translateY(112vh) rotate(720deg)}}
+        @media (prefers-reduced-motion:reduce){#hire-celebrate .hc-confetti{display:none}}`;
       document.head.append(style);
     }
     const el = document.createElement('div');
@@ -1215,6 +1261,17 @@ export class Hud {
       this.t(first ? 'hire.celebrate.first' : 'hire.celebrate.title');
     el.querySelector('.hc-sub')!.textContent = this.t('hire.celebrate.sub');
     document.body.append(el);
+    // DOM 彩带雨铺满全屏（场景层另有粒子+震屏，两层一起才够量级）
+    const confettiColors = ['#d98a94', '#f5c542', '#8aa873', '#c96f4a', '#dfa94e', '#fff3d6'];
+    for (let i = 0; i < 42; i++) {
+      const p = document.createElement('span');
+      p.className = 'hc-confetti';
+      p.style.left = `${Math.random() * 100}vw`;
+      p.style.background = confettiColors[i % confettiColors.length];
+      p.style.animationDuration = `${1.6 + Math.random() * 1.4}s`;
+      p.style.animationDelay = `${Math.random() * 0.5}s`;
+      el.append(p);
+    }
     const rateEl = el.querySelector('.hc-rate')!;
     const t0 = performance.now();
     const step = () => {
@@ -1222,11 +1279,21 @@ export class Hud {
       const cur = beforeRate + (afterRate - beforeRate) * (1 - Math.pow(1 - k, 3));
       rateEl.textContent = this.t('hire.celebrate.rate', { n: fmtRate(cur) });
       if (k < 1 && el.isConnected) requestAnimationFrame(step);
+      else if (el.isConnected) rateEl.classList.add('pop'); // 数字落定再弹一下
     };
     step();
     const pill = document.getElementById('rate-pill');
     if (pill) { pill.classList.remove('bump'); void pill.offsetWidth; pill.classList.add('bump'); }
-    setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 480); }, 2600);
+    // 可跳过：350ms 后任意点按收起（pointer-events:none，点按照常结算）
+    let dismissed = false;
+    const dismiss = () => {
+      if (dismissed) return;
+      dismissed = true;
+      document.removeEventListener('pointerdown', dismiss, true);
+      el.classList.add('out'); setTimeout(() => el.remove(), 480);
+    };
+    setTimeout(() => { if (el.isConnected) document.addEventListener('pointerdown', dismiss, true); }, 350);
+    setTimeout(dismiss, 2800);
   }
   floater(x: number, y: number, text: string, big = false): void {
     if (/\+0(?![\d.])/.test(text)) return; // +0 飘字消灭
@@ -1259,10 +1326,18 @@ export class Hud {
       pill.classList.remove('bump'); void pill.offsetWidth; pill.classList.add('bump');
     }, 680);
   }
+  /** 演出退场等待：墙钟到期但淡出 DOM 还在（卡顿下定时器滞后）也继续排队。 */
+  private celebrateWait(): number {
+    const domWait = document.getElementById('hire-celebrate') ? 220 : 0;
+    return Math.max(this.celebratingUntil - Date.now(), domWait);
+  }
   toast(text: string, urgent = false): void {
     if (!text) return;
     if (this.toastQueue.includes(text)) return;
     if (this.toastShowing && $('toast').textContent === text) return;
+    // 雇猫演出本身就是「目标完成」的庆祝，同帧目标 toast 合并掉不重复弹
+    if (!urgent && text.startsWith('🎉') && Date.now() < this.celebratingUntil) return;
+    if (urgent) this.urgentToasts.add(text);
     // 合并同类排队提示（目标完成/成就/里程碑只留最新一条），防雇猫瞬间刷屏
     const cat = text.startsWith('🎉') ? 'goal' : text.startsWith('🏆') ? 'ach' : '';
     if (cat) this.toastQueue = this.toastQueue.filter((x) =>
@@ -1275,14 +1350,16 @@ export class Hud {
   }
   private nextToast(): void {
     // 雇猫演出在场时非紧急 toast 等演出退场再逐条出，不与横幅/新功能提示叠三层
-    const wait = this.celebratingUntil - Date.now();
-    if (wait > 0 && this.toastQueue.length) {
+    const wait = this.celebrateWait();
+    // 紧急反馈（玩家刚点的禁用解释）不排队；其余等演出退场逐条出
+    if (wait > 0 && this.toastQueue.length && !this.urgentToasts.has(this.toastQueue[0])) {
       this.toastShowing = true;
       clearTimeout(this.toastTimer);
       this.toastTimer = window.setTimeout(() => { this.toastShowing = false; this.nextToast(); }, wait + 60);
       return;
     }
     const text = this.toastQueue.shift();
+    if (text) this.urgentToasts.delete(text);
     const el = $('toast');
     if (!text) { this.toastShowing = false; el.classList.remove('on'); return; }
     this.toastShowing = true;
@@ -1295,6 +1372,13 @@ export class Hud {
     }, 2400);
   }
   banner(title: string, desc: string, countText = ''): void {
+    // 事件横幅撞上雇猫演出：排队到演出退场再出，不叠层（倒计时由 bannerCount 续更）
+    const wait = this.celebrateWait();
+    if (wait > 0) {
+      clearTimeout(this.bannerTimer);
+      this.bannerTimer = window.setTimeout(() => this.banner(title, desc, countText), wait + 60);
+      return;
+    }
     const b = $('banner');
     b.querySelector('.b-title')!.textContent = title;
     b.querySelector('.b-desc')!.textContent = desc;
@@ -1311,7 +1395,7 @@ export class Hud {
     const time = text.match(/[\d:]+\s*[hms]?(?:\s*\d+\s*[ms])?\s*$/)?.[0]?.trim() ?? text;
     el.textContent = /[\u4e00-\u9fff]/.test(text) ? `🐱 猫咪派对倒计时 ${time}` : `🐱 Cat Party in ${time}`;
   }
-  hideBanner(): void { $('banner').classList.remove('on'); }
+  hideBanner(): void { clearTimeout(this.bannerTimer); $('banner').classList.remove('on'); }
 
   modal(opts: {
     icon: string; title: string; body: string; primary: string; secondary?: string;
@@ -1405,6 +1489,10 @@ export class Hud {
     // 二选一优先：故事弹窗已改停手后才弹（见 openStoryModal），不会抢在选择卡前面；
     // 这里只等已打开的弹窗关掉，不叠弹窗
     await new Promise((r) => setTimeout(r, 750));
+    // prestige 大横幅（星星大数字滚动）播完再弹天赋卡，不盖住大时刻；
+    // 等待期间玩家照常点按/买站，操作不被挡。
+    while (Date.now() - this.lastPrestigeAt < 2400)
+      await new Promise((r) => setTimeout(r, 300));
     while (document.querySelector('#modal-overlay.on'))
       await new Promise((r) => setTimeout(r, 400));
     $('choice-ico').textContent = opts.icon;
@@ -1443,7 +1531,23 @@ export class Hud {
           + (o.gain ? `<div class="c-gain"></div>` : '')
           + `<div class="c-tap"></div>`;
         if (o.cost) card.querySelector('.c-cost')!.textContent = o.cost;
-        if (o.gain) card.querySelector('.c-gain')!.textContent = o.gain;
+        if (o.gain) {
+          const gainEl = card.querySelector('.c-gain')!;
+          if (opts.dilemma) {
+            // 收益行里混着负项倍率（×0.6）：逐段上色，<1 红色↓、>1 绿色↑，
+            // 陌生人一眼分清哪项涨哪项跌，不把代价误读成收益。
+            gainEl.textContent = '';
+            o.gain.split(' · ').forEach((seg, i) => {
+              if (i) gainEl.append(' · ');
+              const m = seg.match(/×([\d.]+)/);
+              const span = document.createElement('span');
+              if (m && Number(m[1]) < 1) { span.style.color = 'var(--red,#c0392b)'; span.textContent = `${seg}↓`; }
+              else if (m && Number(m[1]) > 1) span.textContent = `${seg}↑`;
+              else span.textContent = seg;
+              gainEl.append(span);
+            });
+          } else gainEl.textContent = o.gain;
+        }
         card.querySelector('h3')!.textContent = o.name;
         card.querySelector('p')!.textContent = o.desc;
         const tapHint = this.t('choice.tapCard');
@@ -1462,6 +1566,11 @@ export class Hud {
           setTimeout(() => {
             this.cancelChoices = null;
             $('choice-overlay').classList.remove('on');
+            // 专精选定/天赋选定/抉择生效：关卡瞬间全屏大时刻（场景层演出）
+            fx.emit({
+              type: 'grand', kind: opts.dilemma ? 'dilemma' : 'choice',
+              icon: o.icon, name: o.name,
+            });
             resolve(o.id);
           }, 380);
         };
