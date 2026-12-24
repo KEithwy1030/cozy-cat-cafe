@@ -36,6 +36,8 @@ export interface StoryView { index: number; titleKey: string; text: Record<strin
 export interface GameView {
   coins: number; stars: number; perSecond: number; perSecondCalm: number; totalEarned: number; clicks: number;
   boostLeftSec: number; rushLeftSec: number; pawLeftSec: number; nextEventInSec: number;
+  /** 猫咪派对剩余秒（>0 = 高潮期，故事/抉择首弹避开）。 */
+  partyLeftSec: number;
   prestigeGain: number; stations: StationView[]; upgrades: UpgradeView[]; achievements: AchDefView[];
   pendingSpecs: SpecChoiceView[]; talentOffer: TalentView[]; talents: TalentView[];
   earlyPath: string | null; specsChosen: number;
@@ -98,7 +100,7 @@ export class Game {
         totalEarned: st.totalEarned, clicks: st.clicks,
         boostLeftSec: Math.max(0, (st.boostUntil - Date.now()) / 1000),
         rushLeftSec: Math.max(0, (st.rushUntil - Date.now()) / 1000),
-        pawLeftSec: 0, nextEventInSec: 0, prestigeGain: stub.prestigeGain(st),
+        pawLeftSec: 0, nextEventInSec: 0, partyLeftSec: 0, prestigeGain: stub.prestigeGain(st),
         stations,
         upgrades: stub.STUB_UPGRADES.map((u) => ({
           id: u.id, cost: u.cost, owned: Boolean(st.upgrades[u.id]),
@@ -166,6 +168,7 @@ export class Game {
       rushLeftSec: Math.max(0, num(s.rushUntilSec) - num(s.timeSec)),
       pawLeftSec: Math.max(0, num(s.goldenPawUntilSec) - num(s.timeSec)),
       nextEventInSec: Math.max(0, num(s.nextEventAtSec) - num(s.timeSec)),
+      partyLeftSec: Math.max(0, num(api.partyLeftSec?.(s))),
       prestigeGain: num(api.pendingStars?.(s)),
       stations, upgrades, achievements,
       earlyPath: path,

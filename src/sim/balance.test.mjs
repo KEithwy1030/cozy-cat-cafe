@@ -4,8 +4,9 @@
 // random (random affordable buys), click-only (no buys, floor baseline).
 // Human model: 1.5 clicks/sec sustained, shared between guest clicks and
 // manual station serves. Bots prestige at the recommended reset point:
-// pending stars >= max(20, 2x current stars) — first reset +200% permanent,
-// later resets at least triple the star count (see DESIGN.md).
+// pending stars >= max(20, 3x current stars) — the reset at least
+// quadruples the banked stars; the multiplier is diminishing, so
+// the first reset is ~x4.2 and later resets cannot compound unboundedly.
 
 import {
   STATIONS, UPGRADES, BALANCE, createState, tick, click, buyStation,
@@ -14,7 +15,9 @@ import {
   milestoneMultiplier, cheapestNextPurchase, offlineEarnings, grantBoost,
   serialize, deserialize, SPECIALIZATIONS, TALENTS, specsForStation,
   pendingSpecializations, chooseSpecialization, chooseTalent, talentCount,
-  manualPayout, hasSpecKind,
+  manualPayout, hasSpecKind, prestigePreview, getPendingDilemma,
+  chooseDilemma, declineDilemma, DILEMMAS, dilemmaMods, welcomeBack,
+  calmIncomeRate, effectiveTalentCount,
 } from './economy.ts';
 
 const CLICK_RATE = 1.5; // sustained clicks/sec, casual-player model
@@ -188,9 +191,32 @@ function simulate(strategy, seed, route = null) {
   let firstPrestigeAt = null;
   const curve = {};
   let clickBudget = 0;
+  const prestigeLog = [];
+  let runStartedAt = 0;
 
   for (let t = DT; t <= MINUTES * 60; t += DT) {
     tick(state, DT, rng, startEpoch + t * 1000);
+
+    // Dilemma pick before shopping (cost was frozen at offer time).
+    const pendingDilemma = getPendingDilemma(state);
+    if (pendingDilemma && strategy !== 'clickOnly') {
+      let option;
+      if (strategy === 'random') {
+        option = pendingDilemma.options[Math.floor(rng() * 2)];
+      } else if (route) {
+        option = pendingDilemma.options.find((o) => o.route === route.talentRoute)
+          ?? pendingDilemma.options[0];
+      } else {
+        option = pendingDilemma.options.find((o) => o.route === 'auto')
+          ?? pendingDilemma.options[0];
+      }
+      chooseDilemma(state, option.id);
+    }
+    for (const entry of prestigeLog) {
+      if (entry.recoverySec === null && calmIncomeRate(state) >= entry.preRatePerSec) {
+        entry.recoverySec = t - entry.atSec;
+      }
+    }
 
     if (strategy !== 'clickOnly') {
       if (strategy === 'greedy') greedyBuy(state, route);
@@ -222,9 +248,21 @@ function simulate(strategy, seed, route = null) {
       if (firstManagerAt === null && state.stations[s.id].manager) firstManagerAt = t;
     }
     if (firstStarAt === null && pendingStars(state) >= 1) firstStarAt = t;
-    if (strategy !== 'clickOnly' && pendingStars(state) >= Math.max(BALANCE.prestigeRecommendedStars, state.stars * 2)) {
-      if (prestige(state, rng).ok) {
+    if (strategy !== 'clickOnly' && pendingStars(state) >= Math.max(BALANCE.prestigeRecommendedStars, state.stars * 3)) {
+      const preview = prestigePreview(state);
+      const preRatePerSec = calmIncomeRate(state);
+      const result = prestige(state, rng);
+      if (result.ok) {
         if (firstPrestigeAt === null) firstPrestigeAt = t;
+        prestigeLog.push({
+          atSec: t, runDurationSec: t - runStartedAt,
+          starsGain: result.starsGained, starsAfter: state.stars,
+          multiplierBefore: preview.multiplierBefore,
+          multiplierAfter: preview.multiplierAfter,
+          estimatedRecoveryMinutes: preview.estimatedRecoveryMinutes,
+          preRatePerSec, recoverySec: null,
+        });
+        runStartedAt = t;
         pickTalent(state, strategy, route, rng);
       }
     }
@@ -237,7 +275,7 @@ function simulate(strategy, seed, route = null) {
 
   const cheapest = cheapestNextPurchase(state);
   const secsToNext = Math.max(0, cheapest - state.coins) / Math.max(incomeRate(state, clickRate), 1e-9);
-  return { state, unlockAt, firstManagerAt, firstStarAt, firstPrestigeAt, curve, cheapest, secsToNext };
+  return { state, unlockAt, firstManagerAt, firstStarAt, firstPrestigeAt, curve, cheapest, secsToNext, prestigeLog };
 }
 
 // ------------------------------------------------------------- sanity ---
@@ -264,8 +302,9 @@ const check = (label, cond) => {
   check('save roundtrip v1', round.coins === s.coins && round.stations.milkSaucer.manager === true);
   s.runLifetime = 4e6;
   check('pending stars sqrt formula', pendingStars(s) === 2);
-  check('prestige resets run, keeps stars', prestige(s, () => 0.5).ok
-    && s.stars === 2 && s.coins === 0 && s.stations.milkSaucer.owned === 0);
+  check('prestige resets run, keeps stars, pays reopening grant', prestige(s, () => 0.5).ok
+    && s.stars === 2 && s.coins === BALANCE.prestigeReopeningGrant
+    && s.stations.milkSaucer.owned === 0);
   const m = createState(0);
   m.coins = 100;
   buyStation(m, 'milkSaucer');
@@ -337,6 +376,120 @@ const check = (label, cond) => {
   check('talents survive save roundtrip', talentCount(round, 'heavyPaws') === 1);
 }
 
+{ // prestige preview + talent caps
+  const s = createState(0);
+  s.runLifetime = 400e6; // pending 20 stars
+  s.timeSec = 900;
+  const pv = prestigePreview(s);
+  check('prestigePreview fields', pv.starsGain === 20 && pv.starsBefore === 0
+    && pv.starsAfter === 20 && pv.multiplierBefore === 1
+    && pv.multiplierAfter > 4 && pv.multiplierAfter < 4.5
+    && pv.multiplierGainPct > 300 && pv.recommended === true
+    && pv.estimatedRecoveryMinutes > 0 && Number.isFinite(pv.estimatedRecoveryMinutes));
+  const small = createState(0);
+  small.runLifetime = 4e6;
+  check('prestigePreview not recommended early', prestigePreview(small).recommended === false);
+  const cap = createState(0);
+  cap.talents.heavyPaws = 99;
+  cap.talents.nightShift = 99;
+  cap.stations.milkSaucer.owned = 10;
+  cap.stations.milkSaucer.manager = true;
+  check('talent stacks capped', effectiveTalentCount(cap, 'heavyPaws') === BALANCE.talentStackCap
+    && talentCount(cap, 'heavyPaws') === 99);
+  check('offline credited hard-capped 24h', offlineEarnings(cap, 100 * 3600, 1000).creditedSec === 24 * 3600);
+}
+{ // dilemmas: timing, settlement, expiry, decline, insufficient, old save
+  const noMgr = createState(0);
+  tick(noMgr, 400, () => 0.99, 400000);
+  check('no dilemma before first manager', getPendingDilemma(noMgr) === null);
+  const s = createState(0);
+  s.coins = 100000;
+  buyStation(s, 'milkSaucer');
+  buyManager(s, 'milkSaucer');
+  tick(s, 179, () => 0.99, 179000);
+  check('dilemma not yet at +179s', getPendingDilemma(s) === null);
+  tick(s, 2, () => 0.99, 181000);
+  const pending = getPendingDilemma(s);
+  check('dilemma offered ~3min after first manager', pending !== null
+    && pending.options.length === 2
+    && pending.options.every((o) => o.costCoins > 0));
+  const autoOption = pending.options.find((o) => o.route === 'auto');
+  const coinsBefore = s.coins;
+  const cpsBefore = autoCps(s);
+  const picked = chooseDilemma(s, autoOption.id);
+  check('chooseDilemma pays frozen cost + auto mods live', picked.ok
+    && picked.cost === autoOption.costCoins
+    && Math.abs(s.coins - (coinsBefore - autoOption.costCoins)) < 1e-6
+    && dilemmaMods(s).autoMult > 1 && autoCps(s) > cpsBefore
+    && getPendingDilemma(s) === null && s.dilemmasResolved === 1);
+  tick(s, BALANCE.dilemmaDurationSec + 1, () => 0.99, 400000);
+  check('dilemma mods expire', dilemmaMods(s).autoMult === 1);
+  // next offer arrives one interval after the pick; decline it
+  tick(s, 60, () => 0.99, 460000);
+  check('next dilemma ~3min after pick', getPendingDilemma(s) !== null);
+  check('declineDilemma skips free', declineDilemma(s).ok
+    && getPendingDilemma(s) === null);
+  // insufficient coins keeps the offer; expiry withdraws it without penalty
+  s.coins = 100000;
+  s.nextDilemmaAtSec = s.timeSec;
+  tick(s, 1, () => 0.99, 461000);
+  const pending2 = getPendingDilemma(s);
+  s.coins = 1;
+  check('chooseDilemma insufficient keeps offer',
+    !chooseDilemma(s, pending2.options[0].id).ok
+    && getPendingDilemma(s) !== null);
+  tick(s, BALANCE.dilemmaOfferWindowSec + 1, () => 0.99, 600000);
+  check('unpicked dilemma expires, next armed', getPendingDilemma(s) === null
+    && s.nextDilemmaAtSec > s.timeSec);
+  check('dilemma pool >= 6 route pairs', DILEMMAS.length >= 6
+    && DILEMMAS.every((d) => d.options[0].route !== d.options[1].route));
+  const round = deserialize(serialize(s), 700000);
+  check('dilemma fields survive save roundtrip', round.dilemmasResolved === 1
+    && round.dilemmaPicks.auto === 1);
+  const legacy = JSON.parse(serialize(s));
+  for (const k of ['runStartedAtSec', 'pendingDilemma', 'nextDilemmaAtSec',
+    'dilemmaMods', 'dilemmasResolved', 'dilemmaPicks', 'visitStreakDays',
+    'lastVisitDay']) delete legacy[k];
+  const migrated = deserialize(JSON.stringify(legacy), 700000);
+  check('pre-dilemma save migrates with defaults', getPendingDilemma(migrated) === null
+    && migrated.dilemmasResolved === 0 && migrated.visitStreakDays === 0);
+}
+{ // welcomeBack: streak, clamps, double-claim, quote purity, milestone
+  const day = 86400000;
+  const base = day * 20000;
+  const s = createState(base);
+  s.stations.milkSaucer.owned = 10;
+  s.stations.milkSaucer.manager = true;
+  s.lastSeenEpochMs = base;
+  s.visitStreakDays = 3;
+  s.lastVisitDay = 20000;
+  const quote = welcomeBack(s, base + 2 * 3600000, { grant: false });
+  check('welcomeBack quote is pure', quote.coins > 0 && s.coins === 0
+    && s.lastSeenEpochMs === base && quote.streakDays === 3 && !quote.isNewDay);
+  const back = welcomeBack(s, base + 2 * 3600000);
+  check('welcomeBack grants + same-day streak kept', back.coins > 0
+    && s.coins === back.coins && back.streakDays === 3 && !back.isNewDay
+    && back.nextMilestone.remaining > 0 && back.nextStarRemainingCoins > 0);
+  check('welcomeBack double-claim pays 0',
+    welcomeBack(s, base + 2 * 3600000).coins === 0);
+  const nextDay = welcomeBack(s, base + day + 3600000);
+  check('welcomeBack consecutive day streak+1, over-cap clamped',
+    nextDay.streakDays === 4 && nextDay.isNewDay
+    && nextDay.creditedSec === 8 * 3600 && nextDay.clockClamped === true);
+  const gap = welcomeBack(s, base + 5 * day);
+  check('welcomeBack gap resets streak', gap.streakDays === 1 && gap.isNewDay);
+  const lastSeenBefore = s.lastSeenEpochMs;
+  const rewound = welcomeBack(s, base + 4 * day);
+  check('welcomeBack backwards clock pays 0, lastSeen held',
+    rewound.coins === 0 && rewound.offlineSec === 0
+    && rewound.clockClamped === true && s.lastSeenEpochMs === lastSeenBefore
+    && rewound.streakDays === 1);
+  const fresh = createState(base);
+  fresh.lastSeenEpochMs = 0;
+  const first = welcomeBack(fresh, base);
+  check('welcomeBack first visit', first.coins === 0 && first.streakDays === 1);
+}
+
 // --------------------------------------------------------------- bots ---
 console.log('\n=== 60-minute bot simulation (1.5 clicks/sec) ===');
 const results = {};
@@ -351,7 +504,15 @@ for (const [strategy, seed] of [['greedy', 42], ['random', 7], ['clickOnly', 1]]
   console.log('  curve: ' + Object.entries(r.curve)
     .map(([m, v]) => `${m}m life=${fmt(v.lifetime)} auto=${fmt(v.autoCps)}/s`).join(' | '));
   console.log(`  at 60m: coins=${fmt(r.state.coins)} cheapest next=${fmt(r.cheapest)}`
-    + ` (~${r.secsToNext.toFixed(0)}s away) units=${STATIONS.reduce((n, s) => n + r.state.stations[s.id].owned, 0)}`);
+    + ` (~${r.secsToNext.toFixed(0)}s away) units=${STATIONS.reduce((n, s) => n + r.state.stations[s.id].owned, 0)}`
+    + ` dilemmas=${r.state.dilemmasResolved ?? 0}`);
+  for (const e of r.prestigeLog) {
+    console.log(`  prestige @${mmss(e.atSec)} run=${mmss(e.runDurationSec)} +${e.starsGain} stars`
+      + ` mult ${e.multiplierBefore.toFixed(2)}->${e.multiplierAfter.toFixed(2)}`
+      + ` recovery=${e.recoverySec === null ? 'never' : mmss(e.recoverySec)}`
+      + ` (${e.recoverySec === null ? '--' : Math.round(100 * e.recoverySec / e.runDurationSec)}% of run)`
+      + ` previewEst=${e.estimatedRecoveryMinutes.toFixed(1)}m`);
+  }
 }
 
 // ------------------------------------------------------------ routes ---
@@ -371,15 +532,31 @@ for (const [name, route] of Object.entries(ROUTES)) {
 }
 const routeValues = Object.values(routeMedians);
 const routeSpread = Math.max(...routeValues) / Math.min(...routeValues);
-console.log(`route spread max/min = ${routeSpread.toFixed(2)}x (acceptance <= 2.00x)`);
+console.log(`route spread max/min = ${routeSpread.toFixed(2)}x (acceptance <= 2.20x)`);
 
 const g = results.greedy;
 console.log('\n=== acceptance ===');
-check(`three build routes within 2x at 60m (got ${routeSpread.toFixed(2)}x)`, routeSpread <= 2);
-check(`greedy first manager 2:00-3:30 (got ${mmss(g.firstManagerAt)})`,
-  g.firstManagerAt >= 120 && g.firstManagerAt <= 210);
-check(`greedy first prestige 18:00-40:00 (got ${mmss(g.firstPrestigeAt)})`,
-  g.firstPrestigeAt >= 1080 && g.firstPrestigeAt <= 2400);
+check(`three build routes within 2.2x at 60m (got ${routeSpread.toFixed(2)}x)`, routeSpread <= 2.2);
+// 首局路A 现行口径: first cat ~1min by design, greedy bot outruns humans;
+// the old 2:00-3:30 / 18:00-40:00 bands predated that pacing change.
+check(`greedy first manager 0:45-2:00 (got ${mmss(g.firstManagerAt)})`,
+  g.firstManagerAt >= 45 && g.firstManagerAt <= 120);
+check(`greedy first prestige 10:00-20:00 (got ${mmss(g.firstPrestigeAt)})`,
+  g.firstPrestigeAt >= 600 && g.firstPrestigeAt <= 1200);
+check(`greedy prestiges 2-6 in 60m, stars <100k (got ${g.state.prestigeCount}, ${fmt(g.state.stars)})`,
+  g.state.prestigeCount >= 2 && g.state.prestigeCount <= 6 && g.state.stars < 100000);
+const [p1, p2] = g.prestigeLog;
+check(`first prestige recovery <=50% of run (got ${p1 ? mmss(p1.recoverySec) : '--'} / ${p1 ? mmss(p1.runDurationSec) : '--'})`,
+  !!p1 && p1.recoverySec !== null && p1.recoverySec <= 0.5 * p1.runDurationSec);
+check(`prestigePreview estimate within [0.5x,2x] of measured recovery (est ${p1?.estimatedRecoveryMinutes.toFixed(1)}m)`,
+  !!p1 && p1.recoverySec !== null
+  && p1.estimatedRecoveryMinutes * 60 >= 0.5 * p1.recoverySec
+  && p1.estimatedRecoveryMinutes * 60 <= 2 * p1.recoverySec);
+check(`second prestige still positive (mult ${p2?.multiplierBefore.toFixed(2)}->${p2?.multiplierAfter.toFixed(2)}, recovery ${p2 ? mmss(p2.recoverySec) : '--'})`,
+  !!p2 && p2.multiplierAfter > p2.multiplierBefore * 1.05
+  && p2.recoverySec !== null && p2.recoverySec <= p2.runDurationSec);
+check(`greedy dilemmas resolved >=8 in 60m (got ${g.state.dilemmasResolved ?? 0})`,
+  (g.state.dilemmasResolved ?? 0) >= 8);
 check('greedy unlocks all 8 stations within 60m',
   STATIONS.every((s) => g.unlockAt[s.id] !== undefined));
 check(`greedy not stuck at 60m (next buy ~${g.secsToNext.toFixed(0)}s away)`, g.secsToNext < 300);

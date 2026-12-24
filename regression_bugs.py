@@ -134,7 +134,10 @@ try:
         reload(page, 1600)
         page.wait_for_selector('#modal-overlay.on', timeout=10000)
         claim_txt = page.inner_text('#modal-primary')
-        quoted = parse_num(claim_txt.split()[-2] if len(claim_txt.split()) > 1 else claim_txt)
+        title_txt = page.inner_text('#modal-title')
+        check('P1-2 回归面板新文案', 'Welcome back' in title_txt and 'Collect' in claim_txt,
+              f'title={title_txt} claim={claim_txt}')
+        quoted = parse_num(claim_txt.split('+')[-1])
         pre = coins(page)
         check('P1-2 弹窗前未入账', abs(pre - 100) < 60, f'pre={pre} claim={claim_txt}')
         page.click('#modal-secondary')  # 分享翻倍: 离线路不走预览, 直开系统分享(stub成功)
@@ -192,10 +195,13 @@ try:
         }""")
         try:
             page.wait_for_selector('#modal-overlay.on', timeout=8000)
-            ok = 'Away' in page.inner_text('#modal-title')
+            ok = ('Welcome back' in page.inner_text('#modal-title')
+                  and 'Away' in page.inner_text('#modal-body')
+                  and 'Collect' in page.inner_text('#modal-primary'))
         except Exception:
             ok = False
-        check('P1-5 回前台补离线收益', ok, page.inner_text('#modal-title') if ok else 'no modal')
+        check('P1-5 回前台补离线收益', ok,
+              page.inner_text('#modal-title') + ' / ' + page.inner_text('#modal-primary') if ok else 'no modal')
         if ok: page.click('#modal-primary'); page.wait_for_timeout(400)
         ctx.close()
 
@@ -283,8 +289,12 @@ try:
         page.locator('#page-prestige .big-btn').first.click()
         page.wait_for_selector('#modal-overlay.on', timeout=8000)
         body = page.inner_text('#modal-body')
-        check('P1-11 声望确认信息全', '+10%' in body and '×1.3' in body and 'Resets' in body and 'Keeps' in body,
-              body.replace('\n', ' | '))
+        modal_txt = page.inner_text('#modal-overlay')
+        check('P1-11 声望确认信息全(简化弹窗)',
+              '+2' in modal_txt and '×2.4' in modal_txt and '×2.9' in modal_txt
+              and 'You keep' in body and 'Resets' in body
+              and 'Reopen & take' in page.inner_text('#modal-primary'),
+              modal_txt.replace('\n', ' | ')[:220])
         page.keyboard.press('Escape'); page.wait_for_timeout(500)
         check('P2 确认弹窗Esc取消', page.locator('#modal-overlay.on').count() == 0, '')
         ctx.close()

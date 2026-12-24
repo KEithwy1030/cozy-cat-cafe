@@ -32,20 +32,21 @@ const t = (key: string, vars?: Record<string, string | number>): string => {
   return i18nFallback.t(key, vars);
 };
 
-const optional: { audio?: Mod; telemetry?: Mod } = {};
+const optional: { audio?: Mod; telemetry?: Mod; sim?: Mod } = {};
 async function loadOptional(): Promise<void> {
   const grab = async (glob: Record<string, () => Promise<unknown>>) => {
     const loader = Object.values(glob)[0];
     if (!loader) return undefined;
     try { return (await loader()) as Mod; } catch { return undefined; }
   };
-  const [realI18n, audio, telemetry] = await Promise.all([
+  const [realI18n, audio, telemetry, sim] = await Promise.all([
     grab(import.meta.glob('./ui/i18n.ts')),
     grab(import.meta.glob('./ui/audio.ts')),
     grab(import.meta.glob('./ui/telemetry.ts')),
+    grab(import.meta.glob('./sim/economy.ts')),
   ]);
   if (realI18n && typeof realI18n.t === 'function') i18n = realI18n;
-  optional.audio = audio; optional.telemetry = telemetry;
+  optional.audio = audio; optional.telemetry = telemetry; optional.sim = sim;
 }
 function sfx(name: string): void {
   try { optional.audio?.playSfx?.(name); } catch { /* 音效失败不影响玩法 */ }
@@ -61,12 +62,19 @@ interface Meta {
   storyShown: number; milestonesSeen: number[]; prestiges: number; firstTap: boolean;
   /** boost 冷却到期时刻 (epoch ms): instant 4h 一次, double 8h 一次。 */
   boostReadyAt: { instant: number; double: number };
+  /** 连续回访：上次访问的本地日期(YYYY-MM-DD)与连访天数。 */
+  lastVisitDay: string; streakDays: number;
+  /** 本轮开始时刻(epoch ms)，声望恢复时长估算用。 */
+  runStartedAt: number;
+  /** 首个抉择已自动弹过一次（之后只挂药丸，不打断）。 */
+  dilemmaAutoShown?: boolean;
 }
 const BOOST_COOLDOWN_MS = { instant: 4 * 3600 * 1000, double: 8 * 3600 * 1000 } as const;
 interface Save { state: unknown; savedAt: number; meta: Meta }
 const defaultMeta = (): Meta => ({
   lang: 'en', sound: true, music: true, storyShown: -1, milestonesSeen: [], prestiges: 0,
   firstTap: false, boostReadyAt: { instant: 0, double: 0 },
+  lastVisitDay: '', streakDays: 0, runStartedAt: 0, dilemmaAutoShown: false,
 });
 function loadSave(): { save: Save | null; corrupted: boolean } {
   try {
@@ -91,12 +99,49 @@ async function boot(): Promise<void> {
     double: Number(save?.meta?.boostReadyAt?.double) || 0,
   };
   meta.milestonesSeen = Array.isArray(meta.milestonesSeen) ? meta.milestonesSeen : [];
+  meta.streakDays = Number(meta.streakDays) || 0;
+  meta.runStartedAt = Number(meta.runStartedAt) || 0;
+  if (!isDemo) { // 连续回访天数：昨天来过 +1，今天重复打开不变，断了重计
+    const dayKey = (d: Date) => `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+    const today = dayKey(new Date());
+    if (meta.lastVisitDay !== today) {
+      const y = new Date(); y.setDate(y.getDate() - 1);
+      meta.streakDays = meta.lastVisitDay === dayKey(y) ? meta.streakDays + 1 : 1;
+      meta.lastVisitDay = today;
+    } else if (meta.streakDays < 1) meta.streakDays = 1;
+  }
   // 语言优先级：URL ?lang=zh/en > 存档选择 > 浏览器语言（zh* 出中文，其余英文）
   const urlLang = params.get('lang');
   if (urlLang === 'zh' || urlLang === 'en') meta.lang = urlLang;
   else if (!save?.meta?.lang) meta.lang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
   try { i18n.setLang(meta.lang); } catch { /* noop */ }
   const game = new Game(save?.state);
+  // 防御式读取 sim 并行新字段（prestigePreview/待抉择事件/welcomeBack）：
+  // 字段在 view/state/方法任一处出现都接住，缺失时 HUD 用现有数据算或隐藏，不崩。
+  const enrich = (v: ReturnType<Game['view']>) => {
+    const anyGame = game as unknown as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    const st = (anyGame.state ?? {}) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    const o = v as unknown as Record<string, unknown>;
+    const pick = (key: string): unknown => {
+      if (o[key] !== undefined) return o[key];
+      try { if (typeof anyGame[key] === 'function') return anyGame[key](); } catch { /* 忽略 */ }
+      return st[key];
+    };
+    const sim = optional.sim;
+    try { o.prestigePreview = sim?.prestigePreview?.(st) ?? pick('prestigePreview'); }
+    catch { o.prestigePreview = pick('prestigePreview'); }
+    o.welcomeBack = pick('welcomeBack');
+    try {
+      o.pendingDilemma = sim?.getPendingDilemma?.(st) ?? pick('pendingDilemma')
+        ?? pick('pendingChoiceEvent') ?? pick('dilemma') ?? pick('choiceEvent');
+    } catch { o.pendingDilemma = null; }
+    o.runLifetime = typeof st.runLifetime === 'number' ? st.runLifetime : undefined;
+    o.runTimeSec = (Number(st.prestigeCount) || 0) === 0
+      ? (typeof st.timeSec === 'number' ? st.timeSec : undefined)
+      : meta.runStartedAt ? Math.min(4 * 3600, (Date.now() - meta.runStartedAt) / 1000) : undefined;
+    return v;
+  };
+  const gv = () => enrich(game.view());
   track('session_start', { realSim: usingRealSim, returning: Boolean(save) });
   // 音效/音乐独立开关: 各自总线, 互不影响
   try {
@@ -131,7 +176,7 @@ async function boot(): Promise<void> {
     } catch { /* 存储满/禁用时静默 */ }
   };
   const syncScene = () => {
-    const v = game.view();
+    const v = gv();
     fx.emit({
       type: 'sync',
       owned: v.stations.filter((s) => s.level > 0).map((s) => s.id),
@@ -140,7 +185,7 @@ async function boot(): Promise<void> {
   };
 
   let hud: Hud;
-  const achievements = (): AchView[] => game.view().achievements.map((a) => {
+  const achievements = (): AchView[] => gv().achievements.map((a) => {
     const nm = t(a.nameKey), ds = t(a.descKey);
     return {
       id: a.id, icon: '🏆',
@@ -150,7 +195,7 @@ async function boot(): Promise<void> {
     };
   });
   const renderPages = () => {
-    const v = game.view();
+    const v = gv();
     hud.renderUpgrades(v);
     hud.renderAchievements(achievements());
     hud.renderPrestige(v);
@@ -164,7 +209,7 @@ async function boot(): Promise<void> {
 
   // ---------- 分享真闭环（ads.ts 判定，sharecard.ts 出卡，这里只接弹窗） ----------
   const shareSnapshot = (): CafeShareData => {
-    const v = game.view();
+    const v = gv();
     return {
       lang: meta.lang,
       perSecond: v.perSecond,
@@ -195,7 +240,7 @@ async function boot(): Promise<void> {
   const rewardedShare = async (
     kind: BoostKind, withPreview: boolean,
   ): Promise<RewardOutcome | 'downloaded'> => {
-    const text = t('share.text', { n: fmt(game.view().perSecond) });
+    const text = t('share.text', { n: fmt(gv().perSecond) });
     if (adsAvailable()) return showRewarded(kind, text);
     const data = shareSnapshot();
     let cardFile: File | null = null;
@@ -268,7 +313,116 @@ async function boot(): Promise<void> {
     catTraining: '🎓', selfService: '🛎️', nightShift: '🌙',
     eventMagnet: '🧲', longEvents: '⏳', vipFeast: '👑',
   };
+  // ---------- 中后期抉择事件（二选一，可暂缓：先挂药丸不打断） ----------
+  let dilemmaSnoozedUntil = 0;
+  let dilemmaPillFor = '';
+  type DilemmaOpt = { id: string; icon: string; name: string; desc: string; cost?: string; gain?: string };
+  function readDilemma(): { id: string; icon: string; title: string; body: string;
+    options: DilemmaOpt[]; resolve: (id: string) => boolean } | null {
+    const anyGame = game as unknown as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    let raw: any = (gv() as unknown as Record<string, unknown>).pendingDilemma; // eslint-disable-line @typescript-eslint/no-explicit-any
+    if (params.has('dilemma')) raw = { // 仅截图演示：样例抉择
+      id: 'demo-rain', icon: '🌧️', titleKey: 'dilemma.demo.title', bodyKey: 'dilemma.demo.body',
+      options: [
+        { id: 'a', icon: '🥛', nameKey: 'dilemma.demo.a.name', descKey: 'dilemma.demo.a.desc', costCoins: 5000, gainCoins: 30000 },
+        { id: 'b', icon: '☕', nameKey: 'dilemma.demo.b.name', descKey: 'dilemma.demo.b.desc', costCoins: 0, gainCoins: 12000 },
+      ],
+    };
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.options) || raw.options.length < 2) return null;
+    const resolverName = ['chooseDilemma', 'resolveDilemma', 'chooseChoiceEvent',
+      'resolveChoiceEvent', 'applyDilemma', 'chooseEventChoice']
+      .find((fn) => typeof anyGame[fn] === 'function');
+    const simResolve = typeof optional.sim?.chooseDilemma === 'function'
+      ? (id: string) => optional.sim!.chooseDilemma(anyGame.state, id) : null;
+    if (!resolverName && !simResolve && !params.has('dilemma')) return null; // 无结算入口就不展示，防点了没反应
+    const txt = (key: unknown, fallback: unknown): string => {
+      if (typeof key === 'string' && t(key) !== key) return t(key);
+      return typeof fallback === 'string' ? fallback : typeof key === 'string' ? key : '';
+    };
+    const amount = (kind: 'cost' | 'gain', o: Record<string, any>): string | undefined => { // eslint-disable-line @typescript-eslint/no-explicit-any
+      const direct = o[`${kind}Text`];
+      if (typeof direct === 'string' && direct) return direct;
+      const n = o[`${kind}Coins`] ?? (kind === 'gain' ? o.rewardCoins : undefined) ?? o[kind];
+      if (typeof n === 'number' && n > 0) return t(`dilemma.${kind}`, { n: fmt(n) });
+      if (typeof n === 'string' && n) return n;
+      return undefined;
+    };
+    return {
+      id: String(raw.id ?? 'dilemma'),
+      icon: typeof raw.icon === 'string' ? raw.icon : '✨',
+      title: txt(raw.titleKey ?? raw.nameKey, raw.title ?? raw.name) || t('dilemma.title'),
+      body: txt(raw.bodyKey ?? raw.descKey, raw.body ?? raw.desc),
+      options: raw.options.slice(0, 2).map((o: Record<string, any>) => { // eslint-disable-line @typescript-eslint/no-explicit-any
+        // sim 抉择收益 = 路线倍率×时长，现场拼数字行（代价 costCoins 已冻结）
+        const mults = (['click', 'auto', 'event'] as const)
+          .filter((r) => typeof o[`${r}Mult`] === 'number' && o[`${r}Mult`] !== 1)
+          .map((r) => `${t(`dilemma.route.${r}`)} ×${o[`${r}Mult`]}`);
+        const gain = mults.length
+          ? mults.join(' · ') + (o.durationSec
+            ? ` · ${t('dilemma.duration', { n: Math.round(o.durationSec / 60) })}` : '')
+          : amount('gain', o);
+        return {
+          id: String(o.id ?? ''),
+          icon: typeof o.icon === 'string' ? o.icon
+            : o.route === 'click' ? '👆' : o.route === 'event' ? '✨' : '🐾',
+          name: txt(o.nameKey ?? o.titleKey, o.name ?? o.title ?? o.fallbackName),
+          desc: txt(o.descKey, o.desc),
+          cost: amount('cost', o), gain,
+        };
+      }),
+      resolve: (id: string) => {
+        try {
+          if (simResolve) { const r = simResolve(id); return r?.ok !== false; }
+          if (!resolverName) return true;
+          return anyGame[resolverName](id) !== false;
+        } catch { return false; }
+      },
+    };
+  }
+  function maybeDilemmaPill(): void {
+    if (Date.now() < dilemmaSnoozedUntil) return;
+    const d = readDilemma();
+    if (!d) { hud.hideDilemmaPill(); dilemmaPillFor = ''; return; }
+    // 首个抉择自动弹一次让玩家知道有这回事；之后只挂脉冲药丸不打断。
+    // 弹窗/选择卡/待选专精天赋/派对高潮期先挂药丸，下轮再试自动弹。
+    const resolved = Number((game as unknown as Record<string, any>) // eslint-disable-line @typescript-eslint/no-explicit-any
+      .state?.dilemmasResolved) || 0;
+    const v = gv();
+    const busy = choosing || v.talentOffer.length > 0 || v.pendingSpecs.length > 0
+      || (v.partyLeftSec ?? 0) > 0 || document.querySelector('.overlay.on') !== null;
+    if (!isDemo && !params.has('dilemma') && !meta.dilemmaAutoShown
+      && resolved === 0 && !busy) {
+      meta.dilemmaAutoShown = true;
+      dilemmaPillFor = d.id;
+      hud.hideDilemmaPill();
+      persist();
+      void openDilemma(d.id);
+      return;
+    }
+    if (dilemmaPillFor === d.id) return;
+    dilemmaPillFor = d.id;
+    hud.showDilemmaPill(() => { void openDilemma(d.id); });
+  }
+  async function openDilemma(id: string): Promise<void> {
+    const d = readDilemma();
+    if (!d || d.id !== id) { dilemmaPillFor = ''; return; }
+    const pick = await hud.showChoices({
+      icon: d.icon, title: d.title, body: d.body, options: d.options, dilemma: true,
+    });
+    dilemmaPillFor = '';
+    if (pick === '__later__') { dilemmaSnoozedUntil = Date.now() + 120000; return; }
+    if (d.resolve(pick)) {
+      sfx('upgrade'); track('dilemma_pick', { id: d.id, pick });
+      hud.toast(t('dilemma.chosen', { name: d.options.find((o) => o.id === pick)?.name ?? pick }));
+      hud.render(gv(), boostState()); renderPages(); persist();
+    } else { // 金币不够付代价：抉择还在桌上，稍后药丸回来
+      sfx('error'); hud.toast(t('toast.cantAfford'), true);
+      dilemmaSnoozedUntil = Date.now() + 30000;
+    }
+  }
+
   async function processChoices(): Promise<void> {
+    maybeDilemmaPill();
     if (choosing || isDemo || Date.now() < choicesSnoozedUntil) return;
     choosing = true;
     try {
@@ -277,7 +431,7 @@ async function boot(): Promise<void> {
           await new Promise((r) => setTimeout(r, 800));
           continue;
         }
-        const v = game.view();
+        const v = gv();
         if (v.talentOffer.length) {
           const pick = await hud.showChoices({
             icon: '🌟', title: t('talent.title'), body: t('talent.body'),
@@ -322,7 +476,7 @@ async function boot(): Promise<void> {
             const o = pending.options.find((x) => x.id === pick);
             sfx('upgrade'); track('spec_pick', { station: pending.stationId, id: pick });
             hud.toast(t('spec.chosen', { name: o ? (t(o.nameKey) === o.nameKey ? o.fallbackName : t(o.nameKey)) : pick }));
-            hud.render(game.view()); renderPages(); persist();
+            hud.render(gv()); renderPages(); persist();
           }
           continue;
         }
@@ -343,14 +497,14 @@ async function boot(): Promise<void> {
       } else { sfx('error'); hud.toast(t('toast.cantAfford')); }
     },
     onHire: (id) => {
-      const before = game.view();
+      const before = gv();
       const beforeRate = before.perSecondCalm; // 演出报常态速率, 不含派对×3(否则派对一结束数字对不上顶栏)
       const first = !before.stations.some((s) => s.manager);
       if (game.buyManager(id as StationId)) {
         sfx('hire'); track('hire', { id, first });
-        hud.render(game.view(), boostState());
+        hud.render(gv(), boostState());
         // 翻盘演出：全屏提示 + 自动收入数字从旧值跳到新值
-        hud.hireCelebration(beforeRate, game.view().perSecondCalm, first);
+        hud.hireCelebration(beforeRate, gv().perSecondCalm, first);
         fx.emit({ type: 'hire', stationId: id });
         syncScene(); renderPages(); persist();
         if (first) {
@@ -367,7 +521,7 @@ async function boot(): Promise<void> {
       if (r.gain > 0) {
         sfx('coin');
         hud.toast(t('toast.served', { n: fmt(r.gain) }));
-        hud.render(game.view(), boostState());
+        hud.render(gv(), boostState());
       } else {
         sfx('error');
         hud.toast(r.reason === 'cooldown'
@@ -378,7 +532,7 @@ async function boot(): Promise<void> {
     },
     onUpgrade: async (id) => {
       if (id.startsWith('switch')) {
-        const v = game.view();
+        const v = gv();
         const u = v.upgrades.find((x) => x.id === id);
         const from = v.earlyPath === 'goldenClaw' ? t('path.goldenClaw.name') : t('path.quickPaws.name');
         const to = id === 'switchGoldenClaw' ? t('path.goldenClaw.name') : t('path.quickPaws.name');
@@ -391,24 +545,30 @@ async function boot(): Promise<void> {
       }
       if (game.buyUpgrade(id)) {
         sfx('upgrade'); track('upgrade_buy', { id });
-        hud.render(game.view(), boostState()); renderPages();
+        hud.render(gv(), boostState()); renderPages();
       } else { sfx('error'); hud.toast(t('toast.cantAfford')); }
     },
     onPrestige: async () => {
-      const v = game.view();
+      const v = gv();
+      const pv = hud.prestigePreview(v);
       const ok = await hud.modal({
         icon: '⭐', title: t('prestige.title'),
-        body: t('prestige.confirmDetail', {
-          gain: fmt(v.prestigeGain),
-          cur: (1 + v.stars * 0.1).toFixed(1),
-          next: (1 + (v.stars + v.prestigeGain) * 0.1).toFixed(1),
-        }),
-        primary: t('common.confirm'), secondary: t('common.cancel'),
+        hero: `+${fmt(pv.gain)} ★`,
+        body: `${t('prestige.preview.keepTitle')}：${pv.keep.join('、')}\n`
+          + `${t('prestige.preview.loseTitle')}：${pv.lose.join('、')}`,
+        lines: [
+          `📈 ${t('prestige.preview.mult', { cur: pv.curMult.toFixed(1), next: pv.nextMult.toFixed(1) })}`,
+          `⏱️ ${t('prestige.preview.recovery', { time: fmtTime(pv.recoverySec) })}`,
+          `⭐ ${t('prestige.preview.nextStar', { n: fmt(Math.ceil(pv.toNextStar)) })}`,
+        ],
+        primary: t('prestige.confirmAction', { n: fmt(pv.gain) }),
+        secondary: t('prestige.cancelAction'),
       });
       if (!ok) return;
       const gain = game.prestige();
       if (gain > 0) {
         meta.prestiges++;
+        meta.runStartedAt = Date.now();
         sfx('prestige'); track('prestige', { gain });
         fx.emit({ type: 'prestige' });
         hud.toast(t('prestige.done'));
@@ -424,8 +584,8 @@ async function boot(): Promise<void> {
         }), true);
         return;
       }
-      if (kind === 'double' && game.view().boostLeftSec > 0) {
-        hud.toast(t('boost.activeToast', { n: fmtTime(game.view().boostLeftSec) }), true);
+      if (kind === 'double' && gv().boostLeftSec > 0) {
+        hud.toast(t('boost.activeToast', { n: fmtTime(gv().boostLeftSec) }), true);
         return;
       }
       track('ad_offer', { kind });
@@ -444,7 +604,7 @@ async function boot(): Promise<void> {
         : outcome === 'ad' ? t('boost.active', { n: fmtTime(4 * 3600) })
         : outcome === 'copied' || outcome === 'manual' ? t('boost.active', { n: fmtTime(4 * 3600) })
         : t('boost.shared'));
-      hud.render(game.view(), boostState());
+      hud.render(gv(), boostState());
       persist();
     },
     onLang: (lang) => {
@@ -458,7 +618,7 @@ async function boot(): Promise<void> {
       } catch { /* noop */ }
       track('lang_switch', { lang });
       hud.refreshStaticText(); renderPages();
-      hud.render(game.view(), boostState());
+      hud.render(gv(), boostState());
       fx.emit({ type: 'lang' }); // 招牌/连击等画布文案切语言重绘
       persist();
     },
@@ -492,7 +652,7 @@ async function boot(): Promise<void> {
   // ---------- 里程碑 ----------
   const MILESTONES = [1000, 10000, 100000, 1000000, 10000000, 100000000];
   function checkMilestones(): void {
-    const v = game.view();
+    const v = gv();
     for (const m of MILESTONES) {
       if (v.totalEarned >= m && !meta.milestonesSeen.includes(m)) {
         meta.milestonesSeen.push(m);
@@ -542,7 +702,7 @@ async function boot(): Promise<void> {
       hud.flyCoin(e.clientX, e.clientY);
     }
     fx.emit({ type: 'tap', x: x / rect.width, y: y / rect.height });
-    hud.render(game.view(), boostState());
+    hud.render(gv(), boostState());
   });
 
   // ---------- Phaser ----------
@@ -556,7 +716,7 @@ async function boot(): Promise<void> {
 
   // ---------- 主循环 ----------
   hud.demoMode = isDemo;
-  hud.render(game.view(), boostState());
+  hud.render(gv(), boostState());
   renderPages();
   if (loaded.corrupted || game.loadError) hud.toast(t('save.corrupted'));
   hud.layoutOverlays();
@@ -564,7 +724,7 @@ async function boot(): Promise<void> {
   setTimeout(() => { window.dispatchEvent(new Event('resize')); hud.layoutOverlays(); }, 350);
   setTimeout(() => { window.dispatchEvent(new Event('resize')); hud.layoutOverlays(); }, 1500);
   // 新玩家不弹故事挡首屏点按；老存档（已有站点）照常补弹
-  if (game.view().stations.some((s) => s.level > 0)) showStory(game.storyUnlockedIndex());
+  if (gv().stations.some((s) => s.level > 0)) showStory(game.storyUnlockedIndex());
   let last = performance.now();
   let pageTimer = 0;
   setInterval(() => {
@@ -580,7 +740,7 @@ async function boot(): Promise<void> {
       hud.markTabDot('achievements');
       sfx('achievement'); track('achievement', { id });
     }
-    const v = game.view();
+    const v = gv();
     hud.render(v, boostState());
     // 事件倒计时 / 下一事件预告
     if (v.rushLeftSec > 0) hud.bannerCount(t('event.rush.countdown', { n: Math.ceil(v.rushLeftSec) }));
@@ -606,17 +766,52 @@ async function boot(): Promise<void> {
       return;
     }
     const quote = game.offlineQuote(awaySec);
+    // welcomeBack 数据（sim 并行字段，防御式）：有则优先用其金额/连访，缺了本地算
+    let wb = ((gv() as unknown as Record<string, unknown>).welcomeBack ?? {}) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    try {
+      const simWb = optional.sim?.welcomeBack?.(
+        (game as unknown as Record<string, any>).state, Date.now(), // eslint-disable-line @typescript-eslint/no-explicit-any
+        { grant: false, tzOffsetMinutes: -new Date().getTimezoneOffset() });
+      if (simWb && typeof simWb === 'object') wb = { ...wb, ...simWb };
+    } catch { /* 用本地计算 */ }
+    const wbCoins = typeof wb.coins === 'number' ? wb.coins
+      : typeof wb.offlineCoins === 'number' ? wb.offlineCoins : undefined;
+    if (wbCoins !== undefined && wbCoins > quote.coins) quote.coins = wbCoins;
     if (quote.coins < 1) { if (quote.coins > 0) game.grantCoins(quote.coins); return; }
     offlineShowing = true;
     try {
       sfx('offline');
       track('offline_claim', { awaySec: Math.floor(awaySec), gain: Math.floor(quote.coins) });
       const capped = quote.creditedSec < awaySec - 60;
+      const streak = Math.max(meta.streakDays,
+        typeof wb.streakDays === 'number' ? wb.streakDays
+          : typeof wb.streak === 'number' ? wb.streak : 0);
+      // 下一目标差多少：下一站/雇猫/升级里最便宜的一个，按领取后余额算
+      const v = gv();
+      const cands: { label: string; cost: number }[] = [];
+      const nextNew = v.stations.find((x) => x.level === 0);
+      if (nextNew) cands.push({ label: t(`station.${nextNew.id}.name`), cost: nextNew.cost });
+      const hire = v.stations.filter((x) => x.level > 0 && !x.manager)
+        .sort((a, b) => a.managerCost - b.managerCost)[0];
+      if (hire) cands.push({ label: `${t('shop.hire')} · ${t(`station.${hire.id}.name`)}`, cost: hire.managerCost });
+      const up = v.upgrades.filter((x) => !x.owned && !x.locked).sort((a, b) => a.cost - b.cost)[0];
+      if (up) cands.push({ label: t(up.nameKey) === up.nameKey ? up.fallbackName : t(up.nameKey), cost: up.cost });
+      const goal = cands.sort((a, b) => a.cost - b.cost)[0];
+      const short = goal ? goal.cost - (v.coins + quote.coins) : 0;
       const claim = await hud.modal({
-        icon: '🐱', title: t('offline.title'),
-        body: t('offline.desc', { time: fmtTime(awaySec) })
+        icon: '🐱', title: t('welcome.title'),
+        hero: `+${fmt(quote.coins)} 🪙`,
+        body: t('welcome.away', { time: fmtTime(awaySec) })
           + (capped ? ` ${t('offline.cappedNote', { h: Math.round(quote.creditedSec / 3600) })}` : ''),
-        primary: t('offline.claim', { n: fmt(quote.coins) }),
+        lines: [
+          streak > 1 ? t('welcome.streak', { n: streak }) : t('welcome.streakFirst'),
+          ...(goal ? [short > 0
+            ? t('welcome.nextGoal', { goal: goal.label, n: fmt(Math.ceil(short)) })
+            : t('welcome.nextGoalReady', { goal: goal.label })]
+            : wb.nextMilestone ? [t('welcomeBack.nextMilestone', {
+              target: fmt(wb.nextMilestone.target), n: fmt(Math.ceil(wb.nextMilestone.remaining)) })] : []),
+        ],
+        primary: t('welcome.claim', { n: fmt(quote.coins) }),
         secondary: t(adsAvailable() ? 'offline.double' : 'offline.doubleShare'),
         dismiss: 'primary', // 点遮罩/Esc = 收下基础奖励, 不丢钱
       });
@@ -638,7 +833,7 @@ async function boot(): Promise<void> {
           hud.toast(`+${fmt(gained)} 🪙`);
         }
       }
-      hud.render(game.view(), boostState());
+      hud.render(gv(), boostState());
       renderPages();
       persist();
     } finally { offlineShowing = false; }
@@ -682,9 +877,10 @@ async function boot(): Promise<void> {
               ...meta.milestonesSeen, ...(inMeta.milestonesSeen ?? [])])];
             meta.prestiges = Math.max(meta.prestiges, inMeta.prestiges ?? 0);
             meta.firstTap = meta.firstTap || Boolean(inMeta.firstTap);
+            meta.dilemmaAutoShown = meta.dilemmaAutoShown || Boolean(inMeta.dilemmaAutoShown);
           }
           syncScene(); renderPages();
-          hud.render(game.view(), boostState());
+          hud.render(gv(), boostState());
           hud.toast(t('save.synced'));
           void processChoices();
         }

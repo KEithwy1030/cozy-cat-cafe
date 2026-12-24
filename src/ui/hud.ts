@@ -63,7 +63,21 @@ export interface AchView {
   progress: number; done: boolean; cur: number; target: number;
 }
 export interface BoostState { instantCdSec: number; doubleCdSec: number }
-export interface ChoiceOption { id: string; icon: string; tag?: string; name: string; desc: string }
+export interface ChoiceOption {
+  id: string; icon: string; tag?: string; name: string; desc: string;
+  /** 抉择卡代价/收益数字行（已本地化短句），缺省不显示。 */
+  cost?: string; gain?: string;
+}
+/** 声望预览（sim 并行加字段，形状未定死）：全部可选，缺了用现有数据算。 */
+export interface PrestigePreviewView {
+  starsGain?: number; gain?: number; pendingStars?: number;
+  currentMult?: number; curMult?: number; nextMult?: number; multAfter?: number;
+  multiplierBefore?: number; multiplierAfter?: number;
+  recoverySec?: number; etaSec?: number; recoverSec?: number;
+  estimatedRecoveryMinutes?: number; recommended?: boolean;
+  nextStarAt?: number; coinsToNextStar?: number; toNextStar?: number;
+  keep?: string[]; lose?: string[]; resets?: string[];
+}
 export interface SettingsView { lang: string; sound: boolean; music: boolean }
 
 interface GoalState {
@@ -78,7 +92,8 @@ interface GoalState {
   /** 同样推进目标的备选购买键（如 grow 的雇猫路线），攒钱中不降级。 */
   advanceTargets?: HTMLElement[];
 }
-const GOAL_IDS = ['tap', 'buyFirst', 'staff', 'second', 'expand', 'prestige', 'done'];
+const GOAL_IDS = ['tap', 'buyFirst', 'staff', 'second', 'expand',
+  'spec', 'nextStation', 'growSpec', 'hireNext', 'prestige'];
 const TUTORIAL_DONE_KEY = 'cozy-cat-cafe:tutorial-done';
 function loadTutorialDone(): string[] {
   try {
@@ -103,9 +118,11 @@ export class Hud {
   private upgradeEls = new Map<string, { card: HTMLElement; btn: HTMLButtonElement; sig: string }>();
   private achEls = new Map<string, { row: HTMLElement; sig: string }>();
   private prestigeEls: {
-    title: HTMLElement; desc: HTMLElement; cur: HTMLElement; gain: HTMLElement;
+    title: HTMLElement; desc: HTMLElement; preview: HTMLElement;
     btn: HTMLButtonElement; talentsCard: HTMLElement; sig: string;
   } | null = null;
+  private celebratingUntil = 0; // 雇猫演出期间 toast 排队合并，不叠三层
+  private dilemmaPill: HTMLButtonElement | null = null;
   private settingsEls: {
     sel: HTMLSelectElement; sound: HTMLButtonElement; music: HTMLButtonElement;
     labels: HTMLElement[]; sig: string;
@@ -129,6 +146,7 @@ export class Hud {
   private tutorialDone = new Set<string>(loadTutorialDone());
   // 故事弹窗延迟：记玩家最后一次操作，停手/目标推进后才弹，不打断连点
   private lastInputAt = 0;
+  private partyLeftSec = 0; // 派对高潮期故事弹窗延后（render 每帧更新）
   private storyChain: Promise<unknown> = Promise.resolve();
   private modalIsStory = false;
   private modalDismiss: 'primary' | 'secondary' = 'secondary';
@@ -279,6 +297,7 @@ export class Hud {
   /** 每帧/每 tick 刷新数值（只改文本与状态，不重建 DOM）。 */
   render(v: GameView, boost?: BoostState): void {
     const t = this.t;
+    this.partyLeftSec = v.partyLeftSec ?? 0;
     $('coins').textContent = fmt(v.coins);
     $('rate').textContent = t('hud.perSecond', { n: fmtRate(v.perSecond) });
     $('stars').textContent = fmt(v.stars);
@@ -319,8 +338,12 @@ export class Hud {
         const note = document.getElementById('boost-note');
         if (note) {
           note.textContent = t(ads ? 'ads.unlock.toast' : 'ads.unlock.toastShare');
-          note.style.display = '';
-          setTimeout(() => { note.style.display = 'none'; }, 8000);
+          // 雇猫演出退场后再露新功能提示，不与横幅叠层
+          const delay = Math.max(0, this.celebratingUntil - Date.now());
+          setTimeout(() => {
+            note.style.display = '';
+            setTimeout(() => { note.style.display = 'none'; }, 8000);
+          }, delay);
         }
       }
       this.adsShown = unlocked;
@@ -630,16 +653,63 @@ export class Hud {
     }
   }
 
+  /** 声望预览数据：优先 sim 的 prestigePreview（防御式多名读取），
+   *  缺字段用现有 view 算（星倍率 1+2.4·log10(1+星)、下一星门槛 sqrt 公式、恢复时长估算）。 */
+  prestigePreview(v: GameView): {
+    gain: number; curMult: number; nextMult: number;
+    recoverySec: number; toNextStar: number; keep: string[]; lose: string[];
+  } {
+    const t = this.t;
+    const raw = ((v as unknown as Record<string, unknown>).prestigePreview
+      ?? {}) as PrestigePreviewView;
+    const num = (...xs: unknown[]): number | undefined => {
+      for (const x of xs) if (typeof x === 'number' && Number.isFinite(x)) return x;
+      return undefined;
+    };
+    const gain = Math.max(0, Math.floor(num(raw.starsGain, raw.gain, raw.pendingStars) ?? v.prestigeGain));
+    const curMult = num(raw.currentMult, raw.curMult, raw.multiplierBefore)
+      ?? 1 + 2.4 * Math.log10(1 + Math.max(0, v.stars));
+    const nextMult = num(raw.nextMult, raw.multAfter, raw.multiplierAfter)
+      ?? 1 + 2.4 * Math.log10(1 + Math.max(0, v.stars + gain));
+    const runLifetime = num((v as unknown as Record<string, unknown>).runLifetime)
+      ?? (v.stars === 0 ? v.totalEarned : gain * gain * 1e6);
+    const toNextStar = num(raw.coinsToNextStar, raw.toNextStar)
+      ?? Math.max(0, (gain + 1) * (gain + 1) * 1e6 - runLifetime);
+    // 恢复估算：本轮用时（main 注入 runTimeSec）按乘数比缩短；无则按收入规模粗估
+    const runTime = num((v as unknown as Record<string, unknown>).runTimeSec);
+    const recoverySec = num(raw.recoverySec, raw.etaSec, raw.recoverSec,
+        raw.estimatedRecoveryMinutes !== undefined ? raw.estimatedRecoveryMinutes * 60 : undefined)
+      ?? (gain > 0
+        ? Math.max(180, (runTime && runTime > 300 ? runTime : 1500) * (curMult / nextMult) * 0.85)
+        : 0);
+    const label = (items: string[] | undefined, fallbackKeys: string[]): string[] => {
+      if (!Array.isArray(items) || !items.length) return fallbackKeys.map((k) => t(k));
+      return items.map((x) => {
+        const key = `prestige.keep.${x}`;
+        const key2 = `prestige.lose.${x}`;
+        if (t(key) !== key) return t(key);
+        if (t(key2) !== key2) return t(key2);
+        return t(x) !== x ? t(x) : x;
+      });
+    };
+    return {
+      gain, curMult, nextMult, recoverySec, toNextStar,
+      keep: label(raw.keep, ['prestige.keep.stars', 'prestige.keep.talents',
+        'prestige.keep.achievements', 'prestige.keep.story']),
+      lose: label(raw.lose ?? raw.resets, ['prestige.lose.coins', 'prestige.lose.stations',
+        'prestige.lose.managers', 'prestige.lose.upgrades', 'prestige.lose.path']),
+    };
+  }
+
   renderPrestige(v: GameView): void {
     const t = this.t;
     const page = $('page-prestige');
     if (this.pagesStale) { page.innerHTML = ''; this.prestigeEls = null; }
     if (!this.prestigeEls) {
       const card = document.createElement('div');
-      card.className = 'card';
-      card.style.textAlign = 'center';
-      card.innerHTML = `<div style="font-size:52px">⭐</div><h3></h3><p class="p-desc"></p>
-        <p><b class="p-cur"></b><br><span class="p-gain"></span></p>`;
+      card.className = 'card prestige-card';
+      card.innerHTML = `<div class="p-star">⭐</div><h3></h3><p class="p-desc"></p>
+        <div class="p-preview"></div>`;
       const btn = document.createElement('button');
       btn.className = 'big-btn';
       btn.addEventListener('click', () => {
@@ -655,22 +725,38 @@ export class Hud {
       page.append(card, talentsCard);
       this.prestigeEls = {
         title: card.querySelector('h3')!, desc: card.querySelector('.p-desc')!,
-        cur: card.querySelector('.p-cur')!, gain: card.querySelector('.p-gain')!,
+        preview: card.querySelector('.p-preview')!,
         btn, talentsCard, sig: '',
       };
     }
     const els = this.prestigeEls;
+    const pv = this.prestigePreview(v);
     const talentSig = v.talents.map((tl) => `${tl.id}x${tl.count}`).join(',');
-    const sig = `${v.stars}|${v.prestigeGain}|${talentSig}`;
+    const sig = [v.stars, pv.gain, Math.round(pv.toNextStar), talentSig].join('|');
     if (els.sig !== sig) {
       els.sig = sig;
       els.title.textContent = t('prestige.title');
       els.desc.textContent = t('prestige.desc');
-      els.cur.textContent = t('prestige.current', { n: fmt(v.stars) });
-      els.gain.textContent = v.prestigeGain > 0
-        ? t('prestige.gain', { n: fmt(v.prestigeGain) }) : t('prestige.locked');
-      els.btn.textContent = `⭐ ${t('prestige.button')}${v.prestigeGain > 0 ? ` (+${fmt(v.prestigeGain)})` : ''}`;
-      if (v.prestigeGain > 0) {
+      const rows: string[] = [];
+      rows.push(pv.gain > 0
+        ? `<div class="p-gain-big">${t('prestige.preview.gain', { n: fmt(pv.gain) })}</div>`
+        : `<div class="p-gain-big locked">${t('prestige.locked')}</div>`);
+      rows.push(`<div class="p-row">📈 ${t('prestige.preview.mult', {
+        cur: pv.curMult.toFixed(1), next: pv.nextMult.toFixed(1) })}</div>`);
+      if (pv.gain > 0)
+        rows.push(`<div class="p-row">⏱️ ${t('prestige.preview.recovery', {
+          time: fmtTime(pv.recoverySec) })}</div>`);
+      rows.push(`<div class="p-row">⭐ ${t('prestige.preview.nextStar', {
+        n: fmtCeil(pv.toNextStar) })}</div>`);
+      rows.push(`<div class="p-cols"><div class="p-col keep"><h4>${t('prestige.preview.keepTitle')}</h4>`
+        + pv.keep.map((x) => `<div>${x}</div>`).join('')
+        + `</div><div class="p-col lose"><h4>${t('prestige.preview.loseTitle')}</h4>`
+        + pv.lose.map((x) => `<div>${x}</div>`).join('') + '</div></div>');
+      els.preview.innerHTML = rows.join('');
+      els.btn.textContent = pv.gain > 0
+        ? t('prestige.buttonGain', { n: fmt(pv.gain) })
+        : t('prestige.buttonLocked', { n: fmtCeil(pv.toNextStar) });
+      if (pv.gain > 0) {
         els.btn.removeAttribute('aria-disabled');
         els.btn.classList.remove('is-disabled');
         delete els.btn.dataset.reason;
@@ -906,27 +992,77 @@ export class Hud {
         purchaseTarget: this.stationEls.get(nextNew.id)?.buy ?? null,
       };
     }
-    // 6 声望：星星数比进入本级时增加才算完成（老玩家重开一轮同样成立）
-    if (this.prestigeStarsBase === null) this.prestigeStarsBase = v.stars;
-    if (v.stars <= this.prestigeStarsBase) {
-      const ready = v.prestigeGain >= 1;
+    // 6+ 中后期梯子（永不断）：待选专精 → 声望已攒够大额 → 开下一站 →
+    // 升站到 25 选专精 → 给已开站雇猫 → 声望。重开后从第 1 级快速再爬一遍，
+    // 到这里继续指向下一站/专精/声望，不出现「全部完成」死胡同。
+    const specPending = v.stations.find((s) => s.specPending);
+    if (specPending) return {
+      index: 5, id: 'spec',
+      title: t('goal.spec.title', { station: t(`station.${specPending.id}.name`) }),
+      reward: t('goal.spec.reward'), frac: 1, progress: '✨', ready: true,
+      target: shopTarget(this.stationEls.get(specPending.id)?.buy, true),
+    };
+    const pv = this.prestigePreview(v);
+    const prestigeWorthIt = pv.gain >= Math.max(5, v.stars);
+    if (!prestigeWorthIt && nextNew) {
+      const g = coinsGoal(nextNew.cost);
       return {
-        index: 5, id: 'prestige', title: t('goal.prestige.title'),
-        reward: ready
-          ? t('goal.prestige.reward', { n: fmt(v.prestigeGain) })
-          : t('goal.prestige.rewardLocked'),
-        // 首轮 totalEarned==本轮累计，sqrt(total/1e6) 与 sim 的 pendingStars 公式一致
-        frac: ready ? 1 : v.stars === 0 ? Math.min(1, Math.sqrt(v.totalEarned / 1e6)) : 0,
-        progress: `+${fmt(v.prestigeGain)} ★`, ready,
-        tutorialKey: ready ? 'tutorial.prestige' : undefined,
-        target: ready
-          ? document.querySelector<HTMLElement>('.tab[data-tab="prestige"]')
-          : $('tap-zone'),
+        index: 6, id: 'nextStation',
+        title: t('goal.nextStation.title', {
+          station: t(`station.${nextNew.id}.name`), cost: fmt(nextNew.cost),
+        }),
+        reward: g.ready ? t('goal.ready') : t('goal.nextStation.reward'),
+        ...g,
+        target: shopTarget(this.stationEls.get(nextNew.id)?.buy, g.ready),
+        purchaseTarget: this.stationEls.get(nextNew.id)?.buy ?? null,
       };
     }
+    const growCand = owned.filter((s) => s.level < 25 && !s.specNameKey)
+      .sort((a, b) => b.level - a.level)[0];
+    if (!prestigeWorthIt && growCand && growCand.level >= 10) {
+      const g = coinsGoal(growCand.cost);
+      return {
+        index: 7, id: 'growSpec',
+        title: t('goal.growSpec.title', { station: t(`station.${growCand.id}.name`) }),
+        reward: t('goal.growSpec.reward'),
+        frac: growCand.level / 25,
+        progress: t('goal.progressCount', { cur: growCand.level, target: 25 }),
+        ready: g.ready, targetCost: growCand.cost,
+        target: shopTarget(this.stationEls.get(growCand.id)?.buy, g.ready),
+        purchaseTarget: this.stationEls.get(growCand.id)?.buy ?? null,
+      };
+    }
+    if (!prestigeWorthIt && hireCand) {
+      const g = coinsGoal(hireCand.managerCost);
+      return {
+        index: 8, id: 'hireNext',
+        title: t('goal.hireNext.title', {
+          station: t(`station.${hireCand.id}.name`), cost: fmt(hireCand.managerCost),
+        }),
+        reward: g.ready ? t('goal.ready') : t('goal.hireNext.reward'),
+        ...g,
+        target: shopTarget(this.stationEls.get(hireCand.id)?.hire, g.ready),
+        purchaseTarget: this.stationEls.get(hireCand.id)?.hire ?? null,
+      };
+    }
+    // 声望（首轮/再次都走这里）：进度 = 到下一颗星的本轮累计占比
+    const ready = pv.gain >= 1;
+    const runLifetime = typeof (v as unknown as Record<string, unknown>).runLifetime === 'number'
+      ? (v as unknown as Record<string, number>).runLifetime
+      : v.stars === 0 ? v.totalEarned : pv.gain * pv.gain * 1e6;
     return {
-      index: 6, id: 'done', title: t('goal.done.title'), reward: t('goal.done.reward'),
-      frac: 1, progress: `★ ${fmt(v.stars)}`, ready: false, target: null,
+      index: 9, id: 'prestige',
+      title: ready && v.stars > 0
+        ? t('goal.prestigeAgain.title', { n: fmt(pv.gain) }) : t('goal.prestige.title'),
+      reward: ready
+        ? t('goal.prestige.reward', { n: fmt(pv.gain) })
+        : v.stars > 0 ? t('goal.prestigeAgain.rewardLocked') : t('goal.prestige.rewardLocked'),
+      frac: Math.min(1, Math.sqrt(Math.max(0, runLifetime) / 1e6) / (pv.gain + 1)),
+      progress: `+${fmt(pv.gain)} ★`, ready,
+      tutorialKey: ready && v.stars === 0 ? 'tutorial.prestige' : undefined,
+      target: ready
+        ? document.querySelector<HTMLElement>('.tab[data-tab="prestige"]')
+        : $('tap-zone'),
     };
   }
 
@@ -935,14 +1071,15 @@ export class Hud {
     if (!bar) return;
     const g = this.computeGoal(v);
     const total = 6;
-    $('goal-label').textContent = this.t('goal.label', { n: Math.min(g.index + 1, total), total });
+    $('goal-label').textContent = g.index < total
+      ? this.t('goal.label', { n: g.index + 1, total }) : this.t('goal.labelNext');
     $('goal-title').textContent = g.title;
     $('goal-progress').textContent = g.progress;
     $('goal-reward').textContent = g.reward;
     ($('goal-fill') as HTMLElement).style.width = `${Math.round(g.frac * 100)}%`;
     bar.classList.toggle('ready', g.ready);
 
-    const advanced = this.goalIndex >= 0 && g.index > this.goalIndex;
+    const advanced = this.goalIndex >= 0 && this.goalIndex <= 4 && g.index > this.goalIndex;
     const stageChanged = g.index !== this.goalIndex;
     if (advanced) this.celebrateGoal(this.goalTitle);
     if (stageChanged && this.goalIndex >= 0) {
@@ -964,7 +1101,7 @@ export class Hud {
     this.glowEl = glow;
     for (const els of this.stationEls.values())
       for (const btn of [els.buy, els.hire])
-        btn.classList.toggle('goal-target', btn === g.purchaseTarget && g.index <= 4);
+        btn.classList.toggle('goal-target', btn === g.purchaseTarget && g.index <= 8);
     // 底部提示与教学气泡只留一处：首目标（点顾客）完成后底部提示永久退场，
     // 指路由目标条+小气泡承担，不再上下重复同一句话。
     const tapHint = document.getElementById('tap-hint');
@@ -1050,6 +1187,7 @@ export class Hud {
   /** 雇猫翻盘演出：全屏非阻塞横幅 + 自动收入从旧值跳到新值（数字滚动），
    *  速率药丸同步 bump。首雇文案更重；2.6 秒自动退场，不挡点按。 */
   hireCelebration(beforeRate: number, afterRate: number, first: boolean): void {
+    this.celebratingUntil = Date.now() + 2700; // 演出期间 toast 排队，不叠层
     document.getElementById('hire-celebrate')?.remove();
     if (!document.getElementById('hire-celebrate-style')) {
       const style = document.createElement('style');
@@ -1125,13 +1263,25 @@ export class Hud {
     if (!text) return;
     if (this.toastQueue.includes(text)) return;
     if (this.toastShowing && $('toast').textContent === text) return;
-    if (this.toastQueue.length >= 8) this.toastQueue.pop();
+    // 合并同类排队提示（目标完成/成就/里程碑只留最新一条），防雇猫瞬间刷屏
+    const cat = text.startsWith('🎉') ? 'goal' : text.startsWith('🏆') ? 'ach' : '';
+    if (cat) this.toastQueue = this.toastQueue.filter((x) =>
+      !(cat === 'goal' ? x.startsWith('🎉') : x.startsWith('🏆')));
+    if (this.toastQueue.length >= 5) this.toastQueue.pop();
     // 用户刚点的反馈 (禁用解释/冷却) 插队到队首, 不被成就/里程碑刷掉
     if (urgent) this.toastQueue.unshift(text);
     else this.toastQueue.push(text);
     if (!this.toastShowing) this.nextToast();
   }
   private nextToast(): void {
+    // 雇猫演出在场时非紧急 toast 等演出退场再逐条出，不与横幅/新功能提示叠三层
+    const wait = this.celebratingUntil - Date.now();
+    if (wait > 0 && this.toastQueue.length) {
+      this.toastShowing = true;
+      clearTimeout(this.toastTimer);
+      this.toastTimer = window.setTimeout(() => { this.toastShowing = false; this.nextToast(); }, wait + 60);
+      return;
+    }
     const text = this.toastQueue.shift();
     const el = $('toast');
     if (!text) { this.toastShowing = false; el.classList.remove('on'); return; }
@@ -1171,6 +1321,10 @@ export class Hud {
     image?: string;
     /** 只在玩家真点了次按钮时回调（点遮罩/Esc 取消不触发；分享卡下载用）。 */
     onSecondary?: () => void;
+    /** 大数字行（离线收益/声望星星），缺省不显示。 */
+    hero?: string;
+    /** 图标+短句信息行（连访天数/下一目标等），缺省不显示。 */
+    lines?: string[];
   }): Promise<boolean> {
     // 故事弹窗（📖）不打断连点：买首站后先排队，等玩家下一次停手
     // （2.5 秒无操作）或目标推进后短暂停顿（1.2 秒）再弹；二选一优先，
@@ -1193,7 +1347,8 @@ export class Hud {
       const idleMs = now - Math.max(this.lastInputAt, queuedAt);
       const goalAdvanced = this.goalIndex > startGoal;
       const overlayBusy = document.querySelector('.overlay.on') !== null;
-      if (!overlayBusy && now - queuedAt >= 900
+      // 派对高潮期（收益大涨、玩家连点）不弹故事，派对结束再讲
+      if (!overlayBusy && this.partyLeftSec <= 0 && now - queuedAt >= 900
         && (idleMs >= 2500 || (goalAdvanced && idleMs >= 1200))) break;
     }
     const skip = this.t('story.skip');
@@ -1204,6 +1359,7 @@ export class Hud {
     opts: {
       icon: string; title: string; body: string; primary: string; secondary?: string;
       dismiss?: 'primary' | 'secondary'; image?: string; onSecondary?: () => void;
+      hero?: string; lines?: string[];
     },
     isStory: boolean,
   ): Promise<boolean> {
@@ -1219,6 +1375,24 @@ export class Hud {
     }
     $('modal-title').textContent = opts.title;
     $('modal-body').textContent = opts.body;
+    let hero = document.getElementById('modal-hero');
+    if (!hero) {
+      hero = document.createElement('div'); hero.id = 'modal-hero';
+      $('modal-body').before(hero);
+    }
+    hero.textContent = opts.hero ?? '';
+    hero.style.display = opts.hero ? '' : 'none';
+    let lines = document.getElementById('modal-lines');
+    if (!lines) {
+      lines = document.createElement('div'); lines.id = 'modal-lines';
+      $('modal-body').after(lines);
+    }
+    lines.innerHTML = '';
+    for (const line of opts.lines ?? []) {
+      const d = document.createElement('div'); d.className = 'm-line'; d.textContent = line;
+      lines.append(d);
+    }
+    lines.style.display = opts.lines?.length ? '' : 'none';
     $('modal-primary').textContent = opts.primary;
     const sec = $('modal-secondary');
     sec.textContent = opts.secondary ?? '';
@@ -1227,7 +1401,7 @@ export class Hud {
     return new Promise((resolve) => { this.modalResolve = resolve; });
   }
   /** 专精二选一 / 天赋三选一：点卡即选；也可稍后再选（不丢失，稍后重弹）。 */
-  async showChoices(opts: { icon: string; title: string; body: string; options: ChoiceOption[] }): Promise<string> {
+  async showChoices(opts: { icon: string; title: string; body: string; options: ChoiceOption[]; dilemma?: boolean }): Promise<string> {
     // 二选一优先：故事弹窗已改停手后才弹（见 openStoryModal），不会抢在选择卡前面；
     // 这里只等已打开的弹窗关掉，不叠弹窗
     await new Promise((r) => setTimeout(r, 750));
@@ -1255,7 +1429,7 @@ export class Hud {
         laterBtn.className = 'ghost-btn';
         wrap.after(laterBtn);
       }
-      laterBtn.textContent = this.t('choice.later');
+      laterBtn.textContent = this.t(opts.dilemma ? 'dilemma.later' : 'choice.later');
       laterBtn.onclick = later;
       for (const o of opts.options) {
         const card = document.createElement('button');
@@ -1264,7 +1438,12 @@ export class Hud {
         card.dataset.choiceId = o.id;
         card.innerHTML = `<div class="c-ico">${o.icon}</div>`
           + (o.tag ? `<div class="c-tag">${o.tag}</div>` : '')
-          + `<h3></h3><p></p><div class="c-tap"></div>`;
+          + `<h3></h3><p></p>`
+          + (o.cost ? `<div class="c-cost"></div>` : '')
+          + (o.gain ? `<div class="c-gain"></div>` : '')
+          + `<div class="c-tap"></div>`;
+        if (o.cost) card.querySelector('.c-cost')!.textContent = o.cost;
+        if (o.gain) card.querySelector('.c-gain')!.textContent = o.gain;
         card.querySelector('h3')!.textContent = o.name;
         card.querySelector('p')!.textContent = o.desc;
         const tapHint = this.t('choice.tapCard');
@@ -1290,9 +1469,24 @@ export class Hud {
         card.addEventListener('click', pick); // 键盘 Enter 等无 pointerdown 的路径
         wrap.append(card);
       }
+      $('choice-overlay').classList.toggle('dilemma', Boolean(opts.dilemma));
       $('choice-overlay').classList.add('on');
     });
   }
+  /** 抉择事件非强制入口：小药丸挂舞台右下，点开才弹二选一；暂缓后由 main 定时再挂。 */
+  showDilemmaPill(onOpen: () => void): void {
+    if (!this.dilemmaPill) {
+      const b = document.createElement('button');
+      b.id = 'dilemma-pill';
+      $('stage').append(b);
+      this.dilemmaPill = b;
+    }
+    this.dilemmaPill.textContent = this.t('dilemma.pill');
+    this.dilemmaPill.style.display = '';
+    this.dilemmaPill.onclick = () => { this.hideDilemmaPill(); onOpen(); };
+  }
+  hideDilemmaPill(): void { if (this.dilemmaPill) this.dilemmaPill.style.display = 'none'; }
+
   private closeModal(primary: boolean): void {
     $('modal-overlay').classList.remove('on');
     this.modalIsStory = false;

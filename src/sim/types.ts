@@ -141,6 +141,87 @@ export interface TalentDef {
   descKey: I18nKey;
 }
 
+/** Mid/late-game binary choice ("dilemma"): offered ~every 3 min after the
+ *  first manager. Each option boosts one build route and taxes another for
+ *  durationSec, at a coin cost frozen when the choice is offered. */
+export type DilemmaRoute = 'click' | 'auto' | 'event';
+
+export interface DilemmaOptionDef {
+  id: string;
+  route: DilemmaRoute;
+  name: string;
+  nameKey: I18nKey;
+  descKey: I18nKey;
+  /** Timed multipliers while this option is active (1 = neutral). */
+  clickMult: number;
+  autoMult: number;
+  eventMult: number;
+  /** Coin cost as a fraction of coins on hand when offered (frozen then). */
+  costCoinFraction: number;
+  durationSec: number;
+}
+
+export interface DilemmaDef {
+  id: string;
+  name: string;
+  nameKey: I18nKey;
+  descKey: I18nKey;
+  options: [DilemmaOptionDef, DilemmaOptionDef];
+}
+
+/** A dilemma currently on the table, with per-option costs frozen at offer. */
+export interface PendingDilemmaState {
+  id: string;
+  offeredAtSec: number;
+  expiresAtSec: number;
+  optionCosts: Record<string, number>;
+}
+
+/** Active timed modifiers from the last chosen dilemma option. */
+export interface DilemmaMods {
+  clickMult: number;
+  autoMult: number;
+  eventMult: number;
+  untilSec: number;
+  sourceId: string;
+}
+
+/** What the UI shows before the player commits to a prestige. */
+export interface PrestigePreview {
+  starsGain: number;
+  starsBefore: number;
+  starsAfter: number;
+  multiplierBefore: number;
+  multiplierAfter: number;
+  /** (multiplierAfter/multiplierBefore - 1) * 100. */
+  multiplierGainPct: number;
+  /** Calm income rate right now, coins/sec (the recovery target). */
+  currentRatePerSec: number;
+  /** Estimated minutes after reopening to earn at currentRatePerSec again. */
+  estimatedRecoveryMinutes: number;
+  /** True once starsGain reaches the recommended reset threshold. */
+  recommended: boolean;
+}
+
+/** Offline return summary for the welcome-back panel. */
+export interface WelcomeBackResult {
+  /** Real elapsed offline seconds after clamping (>= 0). */
+  offlineSec: number;
+  /** Seconds actually credited after the offline cap. */
+  creditedSec: number;
+  coins: number;
+  rate: number;
+  /** Consecutive-day visit streak (today included). */
+  streakDays: number;
+  isNewDay: boolean;
+  /** True when the clock was clamped (backwards jump or over-cap gap). */
+  clockClamped: boolean;
+  /** Next all-time-lifetime milestone and how far away it is. */
+  nextMilestone: { target: number; current: number; remaining: number; labelKey: I18nKey } | null;
+  /** runLifetime still needed for the next pending prestige star. */
+  nextStarRemainingCoins: number;
+}
+
 export interface StationState {
   owned: number;
   manager: boolean;
@@ -156,7 +237,8 @@ export interface GameState {
   runLifetime: number;
   /** Earnings across all runs (drives story chapters / achievements). */
   allTimeLifetime: number;
-  /** Prestige stars banked from previous runs. Each = +10% all earnings. */
+  /** Prestige stars banked from previous runs. Earnings multiplier is
+   *  diminishing in stars: 1 + K*log10(1+stars) (see economy.ts BALANCE). */
   stars: number;
   prestigeCount: number;
   stations: Record<StationId, StationState>;
@@ -191,6 +273,23 @@ export interface GameState {
   /** Epoch ms of last save/tick, for offline earnings. 0 = never. */
   lastSeenEpochMs: number;
   createdAtEpochMs: number;
+  /** timeSec when the current prestige run started (recovery estimates).
+   *  Optional: saves from before this field default in migrateSave. */
+  runStartedAtSec?: number;
+  /** Dilemma on the table awaiting a pick, if any. */
+  pendingDilemma?: PendingDilemmaState | null;
+  /** timeSec the next dilemma is offered; null = not armed this run. */
+  nextDilemmaAtSec?: number | null;
+  /** Timed modifiers from the last dilemma pick. */
+  dilemmaMods?: DilemmaMods | null;
+  /** Lifetime dilemma picks made (kept across prestige). */
+  dilemmasResolved?: number;
+  /** Lifetime picks per route (kept across prestige). */
+  dilemmaPicks?: Partial<Record<DilemmaRoute, number>>;
+  /** Consecutive-day visit streak for the welcome-back hook. */
+  visitStreakDays?: number;
+  /** Day index of the last welcome-back claim (see welcomeBack). */
+  lastVisitDay?: number;
 }
 
 export interface ClickResult {

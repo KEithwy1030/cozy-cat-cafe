@@ -6,12 +6,16 @@
 import type {
   AchievementDef,
   BoostKind,
+  DilemmaDef,
+  DilemmaMods,
+  DilemmaOptionDef,
   BuyResult,
   ClickResult,
   EventDef,
   EventId,
   GameState,
   OfflineResult,
+  PrestigePreview,
   PrestigeResult,
   SpecializationDef,
   StationDef,
@@ -21,6 +25,7 @@ import type {
   TalentDef,
   TickResult,
   UpgradeDef,
+  WelcomeBackResult,
 } from './types.ts';
 // ---------- 点按目标规则（场景判定 + 经济结算共用） ----------
 // 点中排队顾客 = 全额；点柜台/猫/空处 = 零收益（不再给 +1 假反馈）、不扣 combo，
@@ -83,10 +88,23 @@ export const BALANCE = {
   manualPayoutSec: 1,
   manualCooldownSec: 4,
   prestigeDivisor: 1e6,
-  prestigeBonusPerStar: 0.1,
-  /** UI/bot guidance: prompt prestige at pending >= max(this, 2x current stars);
-   *  resetting below that wastes the run (+10%/star). */
+  /** Prestige multiplier is diminishing: 1 + K*log10(1+stars). The old
+   *  linear per-star bonus compounded with sqrt star gains into 12 prestiges /
+   *  4.2M stars inside one 60-min bot run (刷穿). K=2.4 keeps the first
+   *  reset at 20 stars worth ~x4.2 while 200 stars is ~x6.5, not x21. */
+  prestigeLogCoefficient: 2.4,
+  /** Flat reopening grant on prestige (buy first station + first manager
+   *  without re-grinding pure taps). Flat, never scaled by stars. */
+  prestigeReopeningGrant: 150,
+  /** UI/bot guidance: prompt prestige at pending >= max(this, 3x current
+   *  stars). With a log multiplier, merely doubling the bank buys only
+   *  ~+13% and recovery eats most of the next run (bot-measured); waiting
+   *  to quadruple the bank keeps each reset a real jump. */
   prestigeRecommendedStars: 20,
+  /** Talent stacks past this still count as drafted but stop adding effect,
+   *  so no single talent line can compound without bound. */
+  talentStackCap: 5,
+  clickCritChanceCap: 0.35,
   // The countdown pill is a promise: when it ends the Cat Party starts
   // (15s, all income x3). First party at 60s lands right at the one-minute mark,
   // right after the first big order, so the hire-the-cat saving stretch
@@ -104,6 +122,14 @@ export const BALANCE = {
   luckyNapChargeHours: 12,
   offlineRate: 0.5,
   offlineCapSec: 8 * 3600,
+  /** Hard ceiling on credited offline time however many Night Shift stacks
+   *  (and however far the system clock was pushed forward). */
+  offlineCapMaxSec: 24 * 3600,
+  /** Dilemma cadence: first offer this long after the first manager, then
+   *  one offer per interval after each pick/decline/expiry. */
+  dilemmaIntervalSec: 180,
+  dilemmaOfferWindowSec: 120,
+  dilemmaDurationSec: 180,
   adDoubleDurationSec: 4 * 3600,
   adInstantSec: 2 * 3600,
   /** Station specialization unlock: pick 1 of 2 branches at this many units.
@@ -262,6 +288,125 @@ export const TALENTS: TalentDef[] = [
 export const TALENT_BY_ID: Record<string, TalentDef> = Object.fromEntries(
   TALENTS.map((t) => [t.id, t]),
 );
+
+// Mid/late-game dilemmas: every ~3 min after the first manager the player
+// picks one of two route bets. Each option pays coins (fraction of coins on
+// hand, frozen at offer) and trades one route's rate against another's for
+// 180s — click builds and auto builds genuinely want opposite sides, and
+// the coin sink keeps the choice from being free power. Effects expire
+// before the next offer, so picks never stack.
+const dilemmaOption = (
+  id: string, route: DilemmaOptionDef['route'], name: string,
+  clickMult: number, autoMult: number, eventMult: number, costCoinFraction: number,
+): DilemmaOptionDef => ({
+  id, route, name, nameKey: `dilemma.${id}.name`, descKey: `dilemma.${id}.desc`,
+  clickMult, autoMult, eventMult, costCoinFraction,
+  durationSec: BALANCE.dilemmaDurationSec,
+});
+const dilemma = (
+  id: string, name: string,
+  a: DilemmaOptionDef, b: DilemmaOptionDef,
+): DilemmaDef => ({
+  id, name, nameKey: `dilemma.${id}.name`, descKey: `dilemma.${id}.desc`,
+  options: [a, b],
+});
+export const DILEMMAS: DilemmaDef[] = [
+  dilemma('counterRushVsCrewShift', 'Counter Rush or Crew Shift',
+    dilemmaOption('counterRush', 'click', 'Counter Rush', 2.0, 0.92, 1, 0.15),
+    dilemmaOption('crewShift', 'auto', 'Crew Shift', 0.6, 1.35, 1, 0.15)),
+  dilemma('partyFlyersVsQuietHours', 'Party Flyers or Quiet Hours',
+    dilemmaOption('partyFlyers', 'event', 'Party Flyers', 0.9, 0.92, 1.5, 0.12),
+    dilemmaOption('quietHours', 'auto', 'Quiet Hours', 0.7, 1.32, 0.8, 0.12)),
+  dilemma('hostSpotlightVsBackRoom', 'Host Spotlight or Back Room',
+    dilemmaOption('hostSpotlight', 'click', 'Host Spotlight', 1.95, 0.92, 1.15, 0.15),
+    dilemmaOption('backRoomPrep', 'auto', 'Back Room Prep', 0.65, 1.38, 0.9, 0.15)),
+  dilemma('goldenHourVsSteadyPaws', 'Golden Hour or Steady Paws',
+    dilemmaOption('goldenHour', 'event', 'Golden Hour', 1.1, 0.92, 1.55, 0.15),
+    dilemmaOption('steadyPaws', 'click', 'Steady Paws', 1.9, 0.93, 0.85, 0.15)),
+  dilemma('napRotationVsTipJar', 'Nap Rotation or Tip Jar',
+    dilemmaOption('napRotation', 'auto', 'Nap Rotation', 0.75, 1.4, 1, 0.18),
+    dilemmaOption('tipJarTheatre', 'click', 'Tip Jar Theatre', 2.1, 0.9, 1.1, 0.18)),
+  dilemma('streetParadeVsSlowRoast', 'Street Parade or Slow Roast',
+    dilemmaOption('streetParade', 'event', 'Street Parade', 0.95, 0.92, 1.6, 0.18),
+    dilemmaOption('slowRoast', 'auto', 'Slow Roast', 0.8, 1.42, 0.75, 0.18)),
+];
+export const DILEMMA_BY_ID: Record<string, DilemmaDef> = Object.fromEntries(
+  DILEMMAS.map((d) => [d.id, d]),
+);
+
+/** Active dilemma modifiers, or neutral 1s once expired / never picked. */
+export function dilemmaMods(state: GameState): DilemmaMods {
+  const m = state.dilemmaMods;
+  if (m && state.timeSec < m.untilSec) return m;
+  return { clickMult: 1, autoMult: 1, eventMult: 1, untilSec: 0, sourceId: '' };
+}
+
+/** The dilemma on the table with frozen per-option costs, for the UI. */
+export function getPendingDilemma(state: GameState):
+  (DilemmaDef & { offeredAtSec: number; expiresAtSec: number;
+    options: (DilemmaOptionDef & { costCoins: number })[] }) | null {
+  const pending = state.pendingDilemma;
+  if (!pending) return null;
+  const def = DILEMMA_BY_ID[pending.id];
+  if (!def) return null;
+  return {
+    ...def,
+    offeredAtSec: pending.offeredAtSec,
+    expiresAtSec: pending.expiresAtSec,
+    options: def.options.map((o) => ({
+      ...o, costCoins: pending.optionCosts[o.id] ?? 0,
+    })) as [DilemmaOptionDef & { costCoins: number },
+      DilemmaOptionDef & { costCoins: number }],
+  };
+}
+
+/** Settle a dilemma pick: pay the frozen cost, apply timed route modifiers,
+ *  arm the next offer one interval out. Insufficient coins keeps the offer
+ *  on the table until it expires. */
+export function chooseDilemma(state: GameState, optionId: string): BuyResult {
+  const pending = state.pendingDilemma;
+  if (!pending) return { ok: false, cost: 0, reason: 'locked' };
+  const def = DILEMMA_BY_ID[pending.id];
+  const option = def?.options.find((o) => o.id === optionId);
+  if (!def || !option) return { ok: false, cost: 0, reason: 'unknown' };
+  const cost = Math.max(0, pending.optionCosts[option.id] ?? 0);
+  if (state.coins < cost) return { ok: false, cost, reason: 'insufficient' };
+  state.coins -= cost;
+  state.dilemmaMods = {
+    clickMult: option.clickMult, autoMult: option.autoMult,
+    eventMult: option.eventMult,
+    untilSec: state.timeSec + option.durationSec, sourceId: option.id,
+  };
+  state.pendingDilemma = null;
+  state.nextDilemmaAtSec = state.timeSec + BALANCE.dilemmaIntervalSec;
+  state.dilemmasResolved = (state.dilemmasResolved ?? 0) + 1;
+  const picks = { ...(state.dilemmaPicks ?? {}) };
+  picks[option.route] = (picks[option.route] ?? 0) + 1;
+  state.dilemmaPicks = picks;
+  return { ok: true, cost };
+}
+
+/** Skip the dilemma on the table: no cost, next offer one interval out. */
+export function declineDilemma(state: GameState): BuyResult {
+  if (!state.pendingDilemma) return { ok: false, cost: 0, reason: 'locked' };
+  state.pendingDilemma = null;
+  state.nextDilemmaAtSec = state.timeSec + BALANCE.dilemmaIntervalSec;
+  return { ok: true, cost: 0 };
+}
+
+function offerDilemma(state: GameState): void {
+  const seq = state.dilemmasResolved ?? 0;
+  const def = DILEMMAS[seq % DILEMMAS.length]!;
+  const optionCosts: Record<string, number> = {};
+  for (const o of def.options) {
+    optionCosts[o.id] = Math.floor(state.coins * o.costCoinFraction);
+  }
+  state.pendingDilemma = {
+    id: def.id, offeredAtSec: state.timeSec,
+    expiresAtSec: state.timeSec + BALANCE.dilemmaOfferWindowSec, optionCosts,
+  };
+  state.nextDilemmaAtSec = null;
+}
 
 // Early path: the first real decision, offered the moment the first station
 // is bought. Stored as an extra state field (schema stays v1, like
@@ -564,6 +709,14 @@ export function createState(nowEpochMs: number = Date.now()): GameState {
     luckyNapUntilEpochMs: 0,
     lastSeenEpochMs: nowEpochMs,
     createdAtEpochMs: nowEpochMs,
+    runStartedAtSec: 0,
+    pendingDilemma: null,
+    nextDilemmaAtSec: null,
+    dilemmaMods: null,
+    dilemmasResolved: 0,
+    dilemmaPicks: {},
+    visitStreakDays: 0,
+    lastVisitDay: -1,
   };
 }
 
@@ -645,6 +798,44 @@ export function migrateSave(raw: unknown, nowEpochMs: number = Date.now()): Game
       merged.tapFrenzy = Math.min(60, cleanNum(data.tapFrenzy));
       const ep = (data as { earlyPath?: unknown }).earlyPath;
       setEarlyPath(merged, ep === 'goldenClaw' || ep === 'quickPaws' ? ep : null);
+      // Dilemma / streak / run-clock fields (added after v1 shipped): old
+      // saves get defaults, unknown ids dropped, numbers clamped.
+      merged.runStartedAtSec = Math.min(merged.timeSec, cleanNum(data.runStartedAtSec));
+      const rawPending = data.pendingDilemma;
+      merged.pendingDilemma = rawPending && typeof rawPending === 'object'
+        && DILEMMA_BY_ID[rawPending.id]
+        ? { id: rawPending.id,
+            offeredAtSec: cleanNum(rawPending.offeredAtSec),
+            expiresAtSec: cleanNum(rawPending.expiresAtSec),
+            optionCosts: Object.fromEntries(
+              DILEMMA_BY_ID[rawPending.id]!.options.map((o) => [
+                o.id, cleanNum(rawPending.optionCosts?.[o.id]),
+              ])) }
+        : null;
+      merged.nextDilemmaAtSec = typeof data.nextDilemmaAtSec === 'number'
+        && Number.isFinite(data.nextDilemmaAtSec) && data.nextDilemmaAtSec >= 0
+        ? data.nextDilemmaAtSec : null;
+      const rawMods = data.dilemmaMods;
+      const cleanMult = (v: unknown): number =>
+        (typeof v === 'number' && Number.isFinite(v) ? Math.min(3, Math.max(0.1, v)) : 1);
+      merged.dilemmaMods = rawMods && typeof rawMods === 'object'
+        ? { clickMult: cleanMult(rawMods.clickMult),
+            autoMult: cleanMult(rawMods.autoMult),
+            eventMult: cleanMult(rawMods.eventMult),
+            untilSec: cleanNum(rawMods.untilSec),
+            sourceId: typeof rawMods.sourceId === 'string' ? rawMods.sourceId : '' }
+        : null;
+      merged.dilemmasResolved = cleanInt(data.dilemmasResolved);
+      merged.dilemmaPicks = {};
+      if (data.dilemmaPicks && typeof data.dilemmaPicks === 'object') {
+        for (const route of ['click', 'auto', 'event'] as const) {
+          const n = cleanInt(data.dilemmaPicks[route]);
+          if (n > 0) merged.dilemmaPicks[route] = n;
+        }
+      }
+      merged.visitStreakDays = Math.min(3650, cleanInt(data.visitStreakDays));
+      merged.lastVisitDay = typeof data.lastVisitDay === 'number'
+        && Number.isFinite(data.lastVisitDay) ? Math.floor(data.lastVisitDay) : -1;
       // Tension fields (big order / party): keep sane numbers, drop the rest
       // so a stale or hand-edited save can never wedge the event clocks.
       const tx = tensionOf(merged);
@@ -704,6 +895,12 @@ export function talentCount(state: GameState, id: string): number {
   return state.talents[id] ?? 0;
 }
 
+/** Stacks that actually add effect (drafted stacks past the cap are kept
+ *  for display but stop compounding). All effect sites use this. */
+export function effectiveTalentCount(state: GameState, id: string): number {
+  return Math.min(BALANCE.talentStackCap, talentCount(state, id));
+}
+
 /** The specialization chosen for a station this run, if any. */
 export function specOf(state: GameState, id: StationId): SpecializationDef | undefined {
   const pick = state.specializations[id];
@@ -744,13 +941,13 @@ export function chooseTalent(state: GameState, talentId: string): BuyResult {
 /** Tap Frenzy talent: sustained tapping charges up to +30% all income per
  *  stack; the charge decays when you stop, so idle builds get nothing. */
 export function frenzyMultiplier(state: GameState): number {
-  const stacks = talentCount(state, 'tapFrenzy');
+  const stacks = effectiveTalentCount(state, 'tapFrenzy');
   if (!stacks) return 1;
   return 1 + 0.0055 * stacks * Math.min(state.tapFrenzy, 60);
 }
 
-export function prestigeMultiplier(state: GameState): number {
-  return 1 + BALANCE.prestigeBonusPerStar * state.stars;
+export function prestigeMultiplier(state: GameState, stars: number = state.stars): number {
+  return 1 + BALANCE.prestigeLogCoefficient * Math.log10(1 + Math.max(0, stars));
 }
 
 export function globalMultiplier(state: GameState): number {
@@ -768,7 +965,8 @@ export function adMultiplier(state: GameState): number {
 
 export function rushMultiplier(state: GameState): number {
   if (state.timeSec >= state.rushUntilSec) return 1;
-  return hasUpgrade(state, 'rushHourPlus') ? 4 : BALANCE.rushMultiplier;
+  const base = hasUpgrade(state, 'rushHourPlus') ? 4 : BALANCE.rushMultiplier;
+  return base * dilemmaMods(state).eventMult;
 }
 
 /** Prestige x global x ad x tap frenzy. Rush is applied separately. */
@@ -809,8 +1007,8 @@ export function stationRawOutput(state: GameState, id: StationId, calm = false):
     default: break; // clickFeed / critLink / vipLink / manualMaster pay via actions
   }
   if (st.manager) {
-    mult *= 1 + 0.32 * talentCount(state, 'catTraining');
-    mult *= 1 + 0.12 * talentCount(state, 'nightShift');
+    mult *= 1 + 0.32 * effectiveTalentCount(state, 'catTraining');
+    mult *= 1 + 0.12 * effectiveTalentCount(state, 'nightShift');
   }
   return st.owned * def.baseOutput * mult;
 }
@@ -823,7 +1021,7 @@ export function potentialCps(state: GameState): number {
 /** Fraction of an unmanaged station that earns on its own: Self-Service
  *  talent stacks, or the Quick Paws early path, whichever is larger. */
 export function unmanagedFraction(state: GameState): number {
-  const selfService = Math.min(0.65, 0.17 * talentCount(state, 'selfService'));
+  const selfService = Math.min(0.65, 0.17 * effectiveTalentCount(state, 'selfService'));
   const quick = earlyPath(state) === 'quickPaws' ? BALANCE.earlyQuickSelfServe : 0;
   return Math.max(selfService, quick);
 }
@@ -867,7 +1065,8 @@ export function clickValueBase(
   const stationTypes = STATIONS.filter((s) => state.stations[s.id].owned > 0).length;
   const stationBonus = Math.max(0, stationTypes - 1) * BALANCE.clickBase;
   const raw = flat + stationBonus + potential * cpsPct;
-  return raw * prestigeMultiplier(state) * globalMultiplier(state)
+  return raw * dilemmaMods(state).clickMult
+    * prestigeMultiplier(state) * globalMultiplier(state)
     * (includeAd ? adMultiplier(state) : 1)
     * (includeFrenzy ? frenzyMultiplier(state) : 1);
 }
@@ -902,7 +1101,8 @@ export function effectiveAutoCps(state: GameState): number {
 export function autoCps(state: GameState, includeAd = true): number {
   const mult = prestigeMultiplier(state) * globalMultiplier(state)
     * (includeAd ? adMultiplier(state) : 1) * frenzyMultiplier(state);
-  return autoRawOutput(state) * mult + guestServiceCps(state, includeAd);
+  return autoRawOutput(state) * mult * dilemmaMods(state).autoMult
+    + guestServiceCps(state, includeAd);
 }
 
 /** One station's effective automated coins/sec as paid right now: its own
@@ -915,7 +1115,8 @@ export function stationAutoCps(state: GameState, id: StationId): number {
   const mult = prestigeMultiplier(state) * globalMultiplier(state)
     * adMultiplier(state) * frenzyMultiplier(state) * rushMultiplier(state);
   const st = state.stations[id];
-  const own = stationRawOutput(state, id) * (st.manager ? 1 : unmanagedFraction(state)) * mult;
+  const own = stationRawOutput(state, id) * (st.manager ? 1 : unmanagedFraction(state))
+    * mult * dilemmaMods(state).autoMult;
   if (!st.manager) return own;
   const managedRaw = STATIONS.reduce((sum, s) => sum
     + (state.stations[s.id].manager ? stationRawOutput(state, s.id, true) : 0), 0);
@@ -974,6 +1175,11 @@ export function buyManager(state: GameState, id: StationId): BuyResult {
   state.coins -= cost;
   state.stations[id].manager = true;
   state.stations[id].manualCooldownSec = 0;
+  // First manager of the run arms the dilemma clock (~3 min to first pick).
+  if (managerCount(state) === 1 && state.nextDilemmaAtSec == null
+      && !state.pendingDilemma) {
+    state.nextDilemmaAtSec = state.timeSec + BALANCE.dilemmaIntervalSec;
+  }
   return { ok: true, cost };
 }
 
@@ -1065,8 +1271,8 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
       state.rushUntilSec = Math.max(state.rushUntilSec, state.timeSec + TAP_RULES.comboRushSec);
     }
     const comboMult = 1 + Math.min(state.tapCombo, TAP_RULES.comboCapChain) * TAP_RULES.comboPerChain;
-    const critChance = Math.min(0.5,
-      BALANCE.clickCritChance + 0.025 * talentCount(state, 'heavyPaws'));
+    const critChance = Math.min(BALANCE.clickCritChanceCap,
+      BALANCE.clickCritChance + 0.025 * effectiveTalentCount(state, 'heavyPaws'));
     const crit = rng() < critChance;
     const critMult = BALANCE.clickCritMultiplier
       * (earlyPath(state) === 'goldenClaw' ? BALANCE.earlyGoldenCritMultiplier : 1);
@@ -1080,7 +1286,7 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
       amount += value * comboMult * (TAP_RULES.goldenFactor - 1) / (rushMultiplier(state) * pawMult);
     }
     // Combo Claws talent: every 25th served guest pays a bonus burst.
-    const comboStacks = talentCount(state, 'comboClaws');
+    const comboStacks = effectiveTalentCount(state, 'comboClaws');
     if (serveNo % TAP_RULES.comboRushAt === 0 && comboStacks > 0) {
       combo = true;
       amount += value * 5 * comboStacks
@@ -1127,14 +1333,14 @@ function fireEvent(state: GameState, rng: () => number, nowEpochMs: number): { e
   state.eventsSeen += 1;
   let coins = 0;
   let bonus = '';
-  const longEvents = 1 + 0.6 * talentCount(state, 'longEvents');
+  const longEvents = 1 + 0.6 * effectiveTalentCount(state, 'longEvents');
   // Longer Parties extends the party a little, capped: uncapped stacking
   // made the event route live in a permanent x4 (balance bot, 4.4x spread).
   const partyDur = (hasUpgrade(state, 'rushHourPlus') ? 20 : TENSION.partyDurationSec)
-    + Math.min(12, 4 * talentCount(state, 'longEvents'));
+    + Math.min(12, 4 * effectiveTalentCount(state, 'longEvents'));
   tensionOf(state).partyUntilSec = state.timeSec + partyDur;
   state.rushUntilSec = Math.max(state.rushUntilSec, state.timeSec + partyDur);
-  if (rng() < Math.min(0.65, TENSION.partyBonusChance + 0.12 * talentCount(state, 'vipFeast'))) {
+  if (rng() < Math.min(0.65, TENSION.partyBonusChance + 0.12 * effectiveTalentCount(state, 'vipFeast'))) {
     bonus = (['vipCat', 'goldenPaw', 'luckyNap'] as const)[Math.floor(rng() * 3)]!;
     state.eventsSeen += 1;
     if (bonus === 'goldenPaw') {
@@ -1144,7 +1350,7 @@ function fireEvent(state: GameState, rng: () => number, nowEpochMs: number): { e
       let tip = Math.max(BALANCE.vipTipMin, potentialCps(state) * BALANCE.vipTipPotentialCpsSec)
         * baseMultiplier(state)
         * (hasUpgrade(state, 'vipMagnet') ? 2 : 1)
-        * (1 + 1.4 * talentCount(state, 'vipFeast'));
+        * (1 + 1.4 * effectiveTalentCount(state, 'vipFeast'));
       // VIP Slice specialization: the VIP also buys 520s of that station.
       for (const st of STATIONS) {
         if (hasSpecKind(state, st.id, 'vipLink')) {
@@ -1160,7 +1366,7 @@ function fireEvent(state: GameState, rng: () => number, nowEpochMs: number): { e
   const span = BALANCE.eventIntervalMaxSec - BALANCE.eventIntervalMinSec;
   const interval = Math.max(75, (BALANCE.eventIntervalMinSec + rng() * span)
     * (hasUpgrade(state, 'vipMagnet') ? 0.8 : 1)
-    / (1 + 0.5 * talentCount(state, 'eventMagnet')));
+    / (1 + 0.5 * effectiveTalentCount(state, 'eventMagnet')));
   state.nextEventAtSec = state.timeSec + interval;
   publishBoard(state, 'party', 0, bonus, coins);
   return { event: 'catParty' as unknown as EventId, coins };
@@ -1230,6 +1436,16 @@ export function tick(
     if ((x0.partyUntilSec ?? 0) > state.timeSec - dtSec) x0.partyUntilSec = (x0.partyUntilSec ?? 0) + dtSec;
     if (x0.bigOrder) x0.bigOrder.endsAtSec += dtSec;
     if (x0.nextBigOrderAtSec != null) x0.nextBigOrderAtSec += dtSec;
+    // Dilemma clocks freeze with the modal too: reading the choice must
+    // not eat the offer window or the active modifiers' duration.
+    if (state.pendingDilemma) {
+      state.pendingDilemma.offeredAtSec += dtSec;
+      state.pendingDilemma.expiresAtSec += dtSec;
+    }
+    if (state.nextDilemmaAtSec != null) state.nextDilemmaAtSec += dtSec;
+    if (state.dilemmaMods && state.dilemmaMods.untilSec > state.timeSec - dtSec) {
+      state.dilemmaMods.untilSec += dtSec;
+    }
   }
   if (state.tapFrenzy > 0) state.tapFrenzy = Math.max(0, state.tapFrenzy - 0.5 * dtSec);
   // Combo chain decay: sustained ~1.5 taps/s settles near chain 12 (+10%),
@@ -1272,6 +1488,20 @@ export function tick(
       publishBoard(state, 'bigOrderFailed');
     }
   }
+  // Dilemma clock: offer ~every 3 min once a manager is on staff; an
+  // unpicked offer expires without penalty and re-arms one interval out.
+  if (state.pendingDilemma && state.timeSec >= state.pendingDilemma.expiresAtSec) {
+    state.pendingDilemma = null;
+    state.nextDilemmaAtSec = state.timeSec + BALANCE.dilemmaIntervalSec;
+  }
+  if (!state.pendingDilemma && managerCount(state) >= 1) {
+    if (state.nextDilemmaAtSec == null) {
+      // Pre-dilemma save with a manager already hired: arm from now.
+      state.nextDilemmaAtSec = state.timeSec + BALANCE.dilemmaIntervalSec;
+    } else if (state.timeSec >= state.nextDilemmaAtSec) {
+      offerDilemma(state);
+    }
+  }
   publishBoard(state);
   return {
     autoEarned,
@@ -1288,6 +1518,41 @@ export function pendingStars(state: GameState): number {
   return Math.floor(Math.sqrt(state.runLifetime / BALANCE.prestigeDivisor));
 }
 
+/** Recommended reset point: pending stars at least quadruple the bank. */
+export function prestigeRecommended(state: GameState): boolean {
+  return pendingStars(state)
+    >= Math.max(BALANCE.prestigeRecommendedStars, state.stars * 3);
+}
+
+/** Preview for the prestige panel: stars gained, multiplier before/after,
+ *  and how long reopening takes to earn at today's calm rate again.
+ *  Recovery model: rebuilding the same café with an M-times earnings
+ *  multiplier compresses the run roughly by 1/sqrt(M) (early rebuild is
+ *  click/grant-bound, late rebuild is income-bound), calibrated against
+ *  the balance bot's measured first-prestige recovery. */
+export function prestigePreview(state: GameState): PrestigePreview {
+  const starsGain = pendingStars(state);
+  const multiplierBefore = prestigeMultiplier(state);
+  const multiplierAfter = prestigeMultiplier(state, state.stars + starsGain);
+  const runMinutes = Math.max(1,
+    (state.timeSec - (state.runStartedAtSec ?? 0)) / 60);
+  const ratio = multiplierAfter / Math.max(1, multiplierBefore);
+  const estimatedRecoveryMinutes = starsGain < 1
+    ? runMinutes
+    : Math.max(0.5, runMinutes / Math.sqrt(ratio) * 0.72);
+  return {
+    starsGain,
+    starsBefore: state.stars,
+    starsAfter: state.stars + starsGain,
+    multiplierBefore,
+    multiplierAfter,
+    multiplierGainPct: (ratio - 1) * 100,
+    currentRatePerSec: calmIncomeRate(state),
+    estimatedRecoveryMinutes,
+    recommended: prestigeRecommended(state),
+  };
+}
+
 /** Reset the run for pending stars and draft a talent. Keeps stars,
  *  achievements, story, all-time lifetime, lifetime counters and drafted
  *  talents (permanent, stacking). Clears stations, managers, upgrades and
@@ -1299,8 +1564,12 @@ export function prestige(state: GameState, rng: () => number = Math.random): Pre
   if (gained < 1) return { ok: false, starsGained: 0, talentOffer: [] };
   state.stars += gained;
   state.prestigeCount += 1;
-  state.coins = 0;
+  state.coins = BALANCE.prestigeReopeningGrant;
   state.runLifetime = 0;
+  state.runStartedAtSec = state.timeSec;
+  state.pendingDilemma = null;
+  state.nextDilemmaAtSec = null;
+  state.dilemmaMods = null;
   state.stations = emptyStations();
   state.upgrades = [];
   state.specializations = {};
@@ -1348,8 +1617,9 @@ export function offlineQuote(
   elapsedSec: number,
   nowEpochMs: number = Date.now(),
 ): OfflineResult {
-  const nightShift = talentCount(state, 'nightShift');
+  const nightShift = effectiveTalentCount(state, 'nightShift');
   const creditedSec = Math.min(Math.max(elapsedSec, 0),
+    BALANCE.offlineCapMaxSec,
     BALANCE.offlineCapSec + nightShift * 4 * 3600);
   const baseRate = nowEpochMs < state.luckyNapUntilEpochMs
     ? BALANCE.luckyNapOfflineRate
@@ -1394,4 +1664,77 @@ export function grantBoost(state: GameState, kind: BoostKind): number {
     return 0;
   }
   return earn(state, autoCps(state, false) * BALANCE.adInstantSec);
+}
+
+// ------------------------------------------------------- welcome back ---
+
+/** All-time-lifetime milestone ladder for the welcome-back panel. */
+const LIFETIME_MILESTONES = [
+  1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
+/**
+ * Offline return hook: how long the player was away, what the café earned,
+ * the consecutive-day visit streak, and the next milestone gap.
+ * Default grants the coins and stamps lastSeen/streak (a second call then
+ * pays ~0, so double-claims cannot farm); opts.grant=false is a pure quote
+ * that mutates nothing. Clock abuse is clamped both ways: a backwards jump
+ * pays 0 and never moves lastSeen backwards, a forwards jump is credited
+ * at most the offline cap (<=24h). Day boundaries use UTC plus
+ * opts.tzOffsetMinutes (UI passes the player's local offset).
+ */
+export function welcomeBack(
+  state: GameState,
+  nowEpochMs: number = Date.now(),
+  opts: { tzOffsetMinutes?: number; grant?: boolean } = {},
+): WelcomeBackResult {
+  const grant = opts.grant !== false;
+  const now = Number.isFinite(nowEpochMs) ? nowEpochMs : state.lastSeenEpochMs;
+  const lastSeen = state.lastSeenEpochMs > 0 ? state.lastSeenEpochMs : 0;
+  const rawElapsedSec = lastSeen > 0 ? (now - lastSeen) / 1000 : 0;
+  const offlineSec = Math.max(0, rawElapsedSec);
+  const quote = offlineQuote(state, offlineSec, now);
+  const clockClamped = rawElapsedSec < 0 || offlineSec > quote.creditedSec;
+
+  const tzMs = (opts.tzOffsetMinutes ?? 0) * 60_000;
+  const today = Math.floor((now + tzMs) / 86_400_000);
+  const lastDay = state.lastVisitDay ?? -1;
+  const prevStreak = Math.max(0, state.visitStreakDays ?? 0);
+  let streakDays: number;
+  let isNewDay = false;
+  if (lastDay < 0) { streakDays = 1; isNewDay = true; }
+  else if (today === lastDay) streakDays = Math.max(1, prevStreak);
+  else if (today === lastDay + 1) { streakDays = prevStreak + 1; isNewDay = true; }
+  else if (today > lastDay + 1) { streakDays = 1; isNewDay = true; }
+  else streakDays = Math.max(1, prevStreak); // clock moved backwards: keep
+
+  const coins = grant ? earn(state, quote.coins) : quote.coins;
+  if (grant) {
+    // Never move lastSeen backwards: a rewound clock must not re-arm the
+    // offline window it just failed to exploit.
+    state.lastSeenEpochMs = Math.max(lastSeen, now);
+    if (today >= lastDay) {
+      state.lastVisitDay = today;
+      state.visitStreakDays = streakDays;
+    }
+    if (coins > 0) { checkAchievements(state); checkStory(state); }
+  }
+
+  const current = state.allTimeLifetime + (grant ? 0 : quote.coins);
+  const target = LIFETIME_MILESTONES.find((m) => m > current) ?? null;
+  const nextStarAt = Math.pow(pendingStars(state) + 1, 2) * BALANCE.prestigeDivisor;
+  return {
+    offlineSec,
+    creditedSec: quote.creditedSec,
+    coins,
+    rate: quote.rate,
+    streakDays,
+    isNewDay,
+    clockClamped,
+    nextMilestone: target === null ? null : {
+      target, current, remaining: target - current,
+      labelKey: 'welcomeBack.nextMilestone',
+    },
+    nextStarRemainingCoins: Math.max(0, nextStarAt - state.runLifetime),
+  };
 }

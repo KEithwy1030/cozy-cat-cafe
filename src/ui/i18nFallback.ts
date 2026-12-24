@@ -45,7 +45,7 @@ const EN: Record<string, string> = {
   'toast.served': '+{n} 🪙 served!',
   'offline.title': 'Welcome back! 🐱', 'offline.desc': 'Your cats kept the café running for {time}.',
   'offline.claim': 'Collect {n} coins', 'offline.double': '▶ Double it',
-  'prestige.title': 'Prestige', 'prestige.desc': 'Reopen the café and earn Star Points. Each star boosts all income forever.',
+  'prestige.title': 'Prestige', 'prestige.desc': 'Reopen the café and earn Cozy Stars. More stars = a higher permanent income multiplier (20★ ≈ ×4.2).',
   'prestige.current': 'You have {n} ★', 'prestige.gain': 'Reopening now grants +{n} ★',
   'prestige.button': 'Reopen café', 'prestige.confirm': 'Reopen? Stations reset, stars stay.',
   'prestige.done': 'A brand-new café, same beloved cats ✨',

@@ -22,8 +22,8 @@ one EN + one ZH line each in the sim data.
    a station **specializes**: pick 1 of 2 branches (steady x1.7 vs a
    mechanism branch — tap/crit/event/offline/staffing link). Picks reset on
    prestige, so each run can branch the other way.
-5. **Prestige**: reset the run for stars, each +10% to all earnings,
-   permanently, and **draft 1 of 3 permanent talents** (one offered per
+5. **Prestige**: reset the run for stars; banked stars set a permanent
+   income multiplier `1 + 2.4*log10(1+stars)` (20 stars ≈ x4.2, diminishing), and **draft 1 of 3 permanent talents** (one offered per
    build route: tap / automation / event; re-picking stacks). Second flip
    point ≈ 19 min optimal bot; a real first prestige should land in the
    25–35 min active-play band.
@@ -97,14 +97,15 @@ differentiation, content exhausted in ~1h). Two real decisions, no filler:
 
 ## Prestige
 
-- Pending stars = `floor(sqrt(runLifetime / 1e6))`; each banked star is
-  +10% to all earnings. Reset clears coins, stations, managers, upgrades
+- Pending stars = `floor(sqrt(runLifetime / 1e6))`; banked stars set the
+  permanent multiplier `1 + 2.4*log10(1+stars)` (1 star x1.7, 20 stars
+  x4.2, 200 stars x6.5 — diminishing, cannot be farmed unbounded). Reset clears coins, stations, managers, upgrades
   and specialization picks; keeps stars, talents, achievements, story,
   all-time lifetime. An unpicked talent offer is discarded if you prestige
   again before choosing (UI forces the pick immediately).
-- First star unlocks at ~10 min (greedy bot) but resetting for +10% wastes
+- First star unlocks at ~10 min (greedy bot) but resetting for 1 star wastes
   the run. The game should **prompt** prestige at
-  `pending >= max(20, 2 x current stars)` — first reset +200% permanent
+  `pending >= max(20, 3 x current stars)` — first reset ≈ x4.2 permanent
   (raised from 15 when specialization power pulled the optimal first
   prestige earlier), later resets at least triple the star count. UI shows
   pending stars from 1 star up; the player may reset any time at >= 1.
