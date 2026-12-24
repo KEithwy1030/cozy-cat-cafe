@@ -2,20 +2,23 @@
 // 入口组装：Phaser 场景层 + DOM HUD + sim 适配 + 存档/离线/事件/故事/成就。
 // i18n/telemetry/audio（另一路已落地）经 import.meta.glob 接入，缺失走兜底不崩。
 // t() 顺序：真 i18n → 别名键 → 英文兜底字典 → 键名（i18n 补齐前英文完整可玩）。
-import Phaser from 'phaser';
-import { CafeScene } from './scenes/CafeScene';
+// 首载(C路): Phaser+场景不进主包, 目标条/HUD 先出, 场景 chunk 并行预下载、
+// 首帧后动态 import 执行(见 startScene)。i18n/economy 静态进主包保证中文
+// 目标条与 sim 首帧可用; sharecard/audio/telemetry 非首屏, 用时/空闲再载。
 import { fx } from './scenes/bridge';
+import * as economyMod from './sim/economy';
 import {
   adsAvailable, showRewarded, GAME_URL, type BoostKind, type RewardOutcome, type ShareHooks,
 } from './ui/ads';
-import { downloadShareCard, renderShareCard, type CafeShareData } from './ui/sharecard';
+import type { CafeShareData } from './ui/sharecard';
 import { Hud, fmt, fmtTime, type AchView } from './ui/hud';
+import * as realI18n from './ui/i18n';
 import * as i18nFallback from './ui/i18nFallback';
 import { Game, initSim, usingRealSim } from './ui/simAdapter';
 import { STATION_VISUAL, type StationId } from './assets';
 
 type Mod = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
-let i18n: Mod = i18nFallback as unknown as Mod;
+const i18n: Mod = realI18n as unknown as Mod;
 const KEY_ALIAS: Record<string, string> = {
   'common.confirm': 'ui.confirm', 'common.cancel': 'ui.cancel', 'common.close': 'ui.close',
   'shop.hire': 'staff.hire', 'ach.unlocked': 'achievement.unlocked',
@@ -32,28 +35,41 @@ const t = (key: string, vars?: Record<string, string | number>): string => {
   return i18nFallback.t(key, vars);
 };
 
-const optional: { audio?: Mod; telemetry?: Mod; sim?: Mod } = {};
-async function loadOptional(): Promise<void> {
+const optional: { audio?: Mod; telemetry?: Mod; sim?: Mod } = {
+  sim: economyMod as unknown as Mod,
+};
+/** 音频/埋点非首屏必需: 首帧后空闲再载, 不挡目标条与顾客。 */
+async function loadDeferredOptional(): Promise<void> {
   const grab = async (glob: Record<string, () => Promise<unknown>>) => {
     const loader = Object.values(glob)[0];
     if (!loader) return undefined;
     try { return (await loader()) as Mod; } catch { return undefined; }
   };
-  const [realI18n, audio, telemetry, sim] = await Promise.all([
-    grab(import.meta.glob('./ui/i18n.ts')),
+  const [audio, telemetry] = await Promise.all([
     grab(import.meta.glob('./ui/audio.ts')),
     grab(import.meta.glob('./ui/telemetry.ts')),
-    grab(import.meta.glob('./sim/economy.ts')),
   ]);
-  if (realI18n && typeof realI18n.t === 'function') i18n = realI18n;
-  optional.audio = audio; optional.telemetry = telemetry; optional.sim = sim;
+  optional.audio = audio; optional.telemetry = telemetry;
+  for (const [event, data] of pendingTracks.splice(0)) track(event, data);
 }
 function sfx(name: string): void {
   try { optional.audio?.playSfx?.(name); } catch { /* 音效失败不影响玩法 */ }
 }
+const pendingTracks: [string, Record<string, unknown>][] = [];
 function track(event: string, data?: Record<string, unknown>): void {
-  try { optional.telemetry?.track?.(event, data ?? {}); } catch { /* 埋点失败静默 */ }
+  if (!optional.telemetry) { // 埋点未载完先排队, 载完补发不丢 session_start
+    if (pendingTracks.length < 50) pendingTracks.push([event, data ?? {}]);
+    return;
+  }
+  try { optional.telemetry.track?.(event, data ?? {}); } catch { /* 埋点失败静默 */ }
 }
+/** 分享卡只在点 boost/离线翻倍时需要, 首载不下载不解析。 */
+let sharecardPromise: Promise<typeof import('./ui/sharecard')> | null = null;
+const loadSharecard = () => (sharecardPromise ??= import('./ui/sharecard'));
+const whenIdle = (fn: () => void): void => {
+  if ('requestIdleCallback' in window) requestIdleCallback(fn, { timeout: 1500 });
+  else setTimeout(fn, 300);
+};
 
 // ---------- 存档 ----------
 const SAVE_KEY = 'cozy-cat-cafe-save-v1';
@@ -88,7 +104,7 @@ function loadSave(): { save: Save | null; corrupted: boolean } {
 }
 
 async function boot(): Promise<void> {
-  await Promise.all([initSim(), loadOptional()]);
+  await initSim(); // economy 已在主包, 这里只是接线; 音频/埋点首帧后空闲载
   const params = new URLSearchParams(location.search);
   const isDemo = params.has('demo');
   const loaded = isDemo ? { save: null, corrupted: false } : loadSave();
@@ -143,12 +159,14 @@ async function boot(): Promise<void> {
   };
   const gv = () => enrich(game.view());
   track('session_start', { realSim: usingRealSim, returning: Boolean(save) });
-  // 音效/音乐独立开关: 各自总线, 互不影响
-  try {
-    optional.audio?.initAudio?.();
-    optional.audio?.setSfxMuted?.(!meta.sound);
-    optional.audio?.setMusicMuted?.(!meta.music);
-  } catch { /* noop */ }
+  // 音效/音乐独立开关: 各自总线, 互不影响(音频模块空闲载完后按存档开关初始化)
+  setTimeout(() => whenIdle(() => void loadDeferredOptional().then(() => {
+    try {
+      optional.audio?.initAudio?.();
+      optional.audio?.setSfxMuted?.(!meta.sound);
+      optional.audio?.setMusicMuted?.(!meta.music);
+    } catch { /* noop */ }
+  })), 3500);
 
   if (params.has('demo')) { // 仅截图/演示：铺一个热闹的咖啡馆
     game.debugSeed(300000);
@@ -245,6 +263,7 @@ async function boot(): Promise<void> {
     const data = shareSnapshot();
     let cardFile: File | null = null;
     let previewUrl = '';
+    const { renderShareCard, downloadShareCard } = await loadSharecard();
     try {
       const canvas = await renderShareCard(data, GAME_URL);
       // 预览图降采样（原图只进分享文件），免得弹窗塞 2MB data URL
@@ -685,8 +704,39 @@ async function boot(): Promise<void> {
   }
 
   // ---------- 点按 ----------
+  // 场景 create 前顾客还没进店: 点舞台不结算(sim 无判定默认点中, 会白发币)。
+  // 场景 create 时发 sync 请求, 那一刻起才算顾客可见可点。
+  let sceneReady = false;
+  // 商店站点图标非首屏必需: 场景就绪前先扣下 src, 不与 scene chunk 抢带宽;
+  // 场景就绪(或 10 秒兜底)后恢复, 图标位置先显示 emoji 占位。
+  const heldIcons: HTMLImageElement[] = [];
+  const releaseIcons = (): void => {
+    for (const img of heldIcons.splice(0)) {
+      if (img.dataset.heldSrc) { img.src = img.dataset.heldSrc; delete img.dataset.heldSrc; }
+    }
+  };
+  const iconObserver = new MutationObserver((records) => {
+    if (sceneReady) return;
+    for (const r of records) for (const node of Array.from(r.addedNodes)) {
+      if (!(node instanceof HTMLElement)) continue;
+      node.querySelectorAll<HTMLImageElement>('.station .s-ico img').forEach((img) => {
+        const src = img.getAttribute('src');
+        if (src) { img.dataset.heldSrc = src; img.removeAttribute('src'); heldIcons.push(img); }
+      });
+    }
+  });
+  iconObserver.observe(document.getElementById('page-shop')!, { childList: true, subtree: true });
+  setTimeout(() => { iconObserver.disconnect(); releaseIcons(); }, 10000);
+  fx.on((e) => {
+    if (e.type === 'sync' && !e.owned.length) {
+      sceneReady = true;
+      iconObserver.disconnect();
+      whenIdle(releaseIcons);
+    }
+  });
   const stage = document.getElementById('stage')!;
   document.getElementById('tap-zone')!.addEventListener('pointerdown', (e) => {
+    if (!sceneReady) return;
     const rect = stage.getBoundingClientRect();
     const x = e.clientX - rect.left, y = e.clientY - rect.top;
     const gain = game.click();
@@ -705,19 +755,27 @@ async function boot(): Promise<void> {
     hud.render(gv(), boostState());
   });
 
-  // ---------- Phaser ----------
-  new Phaser.Game({
-    type: Phaser.CANVAS, parent: 'game', width: 960, height: 720, // 2D 场景，Canvas 渲染更稳
-    backgroundColor: '#f7e3c3',
-    scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
-    scene: [CafeScene], fps: { target: 60 }, render: { antialias: true },
-  });
+  // ---------- Phaser(懒执行) ----------
+  // scene chunk 已由 index.html modulepreload 并行下载; 这里等目标条首帧
+  // 画完再 import 执行 Phaser 解析, 首屏文字不被 1MB 引擎堵住。
   fx.on((e) => { if (e.type === 'sync' && !e.owned.length) syncScene(); });
+  const startScene = async (): Promise<void> => {
+    const [{ default: Phaser }, { CafeScene }] = await Promise.all([
+      import('phaser'), import('./scenes/CafeScene'),
+    ]);
+    new Phaser.Game({
+      type: Phaser.CANVAS, parent: 'game', width: 960, height: 720, // 2D 场景，Canvas 渲染更稳
+      backgroundColor: '#f7e3c3',
+      scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
+      scene: [CafeScene], fps: { target: 60 }, render: { antialias: true },
+    });
+  };
 
   // ---------- 主循环 ----------
   hud.demoMode = isDemo;
-  hud.render(gv(), boostState());
-  renderPages();
+  hud.render(gv(), boostState()); // 目标条+商店先出, 非首屏页签空闲再建
+  whenIdle(renderPages);
+  requestAnimationFrame(() => requestAnimationFrame(() => void startScene()));
   if (loaded.corrupted || game.loadError) hud.toast(t('save.corrupted'));
   hud.layoutOverlays();
   // 目标条填字后高度变化会让舞台变矮: 触发 Phaser 重新 FIT, 画布不裁切

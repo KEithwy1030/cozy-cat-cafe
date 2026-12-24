@@ -56,6 +56,22 @@ export function fmtTime(sec: number): string {
   return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
 }
 
+/** 爽感量级分档：按收益绝对量级 log 分 1–5 档（10→1、100→2、3K→3、100K→4、3M→5），
+ *  中后期大额收入演出肉眼可见地比首局大；base 为该类大时刻的保底档。 */
+export function tierForAmount(amount: number, base = 1): number {
+  const score = Math.log10(Math.max(1, Math.abs(amount) || 1));
+  return Math.min(5, Math.max(base, 1 + Math.floor(score / 1.5)));
+}
+/** 从飘字/横幅文案里解析金额（+1.23K / 45M 🪙），解析不到返回 0。 */
+export function parseAmount(text: string): number {
+  const m = text.replace(/,/g, '').match(/([\d.]+)\s*(Qa|Qi|Sx|Sp|Oc|[KMBT])?/);
+  if (!m) return 0;
+  const mult: Record<string, number> = {
+    '': 1, K: 1e3, M: 1e6, B: 1e9, T: 1e12, Qa: 1e15, Qi: 1e18, Sx: 1e21, Sp: 1e24, Oc: 1e27,
+  };
+  return parseFloat(m[1]) * (mult[m[2] ?? ''] ?? 1);
+}
+
 const $ = (id: string) => document.getElementById(id)!;
 const TABS = ['shop', 'upgrades', 'achievements', 'prestige', 'settings'] as const;
 
@@ -161,6 +177,9 @@ export class Hud {
   // 教学气泡淡出计时（同一阶段停留过久自动变淡，不常驻抢画面）
   private bubbleKey = '';
   private bubbleSince = 0;
+  private prevPartyLeft = -1; // 派对开始/冲刺侦测（-1=首帧不演）
+  private lastRainAt = 0; // 大额飘字金币雨限频，防连点刷爆 DOM
+  private overlayGuardUntil = 0; // 弹窗开启瞬间点击穿透保护截止时刻
 
   constructor(private t: TFn, private cb: HudCallbacks) {
     this.buildGoalBar();
@@ -191,8 +210,17 @@ export class Hud {
       if (e.target === $('modal-overlay') && this.modalResolve)
         this.closeModal(this.modalDismiss === 'primary');
     });
+    // toast 永远压在演出横幅（z90）之上，不再被雇猫横幅半遮
+    if (!document.getElementById('toast-layer-style')) {
+      const st = document.createElement('style');
+      st.id = 'toast-layer-style';
+      st.textContent = '#toast{z-index:96!important}'
+        + '#toast.below-celebrate{top:auto!important;bottom:84px}';
+      document.head.append(st);
+    }
     window.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
+      if (Date.now() < this.overlayGuardUntil) return; // 开启瞬间不吃误触 Esc
       if ($('choice-overlay').classList.contains('on')) this.cancelChoices?.();
       else if (this.modalResolve) this.closeModal(this.modalDismiss === 'primary');
     });
@@ -318,14 +346,31 @@ export class Hud {
     }
     this.prevManagers = managers;
     this.partyLeftSec = v.partyLeftSec ?? 0;
+    // 派对量级演出：按派对期预计多赚的钱分档下金币雨（首局小雨、中后期暴雨多波）；
+    // 剩 5 秒冲刺再补一波。pointer-events 穿透，不挡派对期连点。
+    if (!this.demoMode && this.prevPartyLeft >= 0) {
+      const estGain = Math.max(0, v.perSecondCalm) * Math.max(1, this.partyLeftSec) * 2;
+      if (this.prevPartyLeft <= 0 && this.partyLeftSec > 0) {
+        const tier = tierForAmount(estGain, 2);
+        this.celebratingUntil = Math.max(this.celebratingUntil, Date.now() + 1500 + tier * 250);
+        this.grandFx(tier, ['🪙', '🎉', '⭐', '🐾']);
+      } else if (this.prevPartyLeft > 5 && this.partyLeftSec <= 5 && this.partyLeftSec > 0) {
+        this.grandFx(Math.max(2, tierForAmount(estGain, 2) - 1), ['🪙', '🔥', '⭐']);
+      }
+    }
+    this.prevPartyLeft = this.partyLeftSec;
     $('coins').textContent = fmt(v.coins);
     $('rate').textContent = t('hud.perSecond', { n: fmtRate(v.perSecond) });
     $('stars').textContent = fmt(v.stars);
     // prestige 落账瞬间：把确切增量/总量发给场景做大数字滚动 + 星星药丸弹跳
     if (this.prevStars !== null && v.stars > this.prevStars && !this.demoMode) {
+      const gain = v.stars - this.prevStars;
+      // 量级分档：星数增量越大，星雨波次/大字/停留越夸张（5★ 起步 3 档，200★+ 满档）
+      const tier = tierForAmount(gain * 400, 3);
       this.lastPrestigeAt = Date.now();
-      this.celebratingUntil = Date.now() + 2600; // toast 也排队，不叠大横幅
-      fx.emit({ type: 'grand', kind: 'prestige', gain: v.stars - this.prevStars, total: v.stars });
+      this.celebratingUntil = Date.now() + 2400 + tier * 350; // toast 也排队，不叠大横幅
+      fx.emit({ type: 'grand', kind: 'prestige', gain, total: v.stars });
+      this.grandFx(tier, ['⭐', '🌟', '✨', '🪙'], `+${fmt(gain)} ★`);
       const pill = document.getElementById('star-pill');
       if (pill) {
         if (!document.getElementById('grand-pill-style')) {
@@ -392,10 +437,14 @@ export class Hud {
     }
     // 派对药丸首局解释: 第一次看到倒计时时在药丸下方挂一句说明
     if (v.nextEventInSec > 0 && !this.demoMode) this.maybePartyNote();
-    // 画布尺寸变了才重锚定 (resize/旋转/面板变化)
+    // 画布尺寸/位置变了才重锚定 (resize/旋转/面板变化)。位置必须进 key:
+    // 场景异步加载后 hud 的 resize 监听先于 Phaser 注册, dispatch resize 时
+    // layoutOverlays 先跑、Phaser autoCenter 后跑把 margin-left 125 加回来,
+    // 与 left 125 叠成双倍偏移 (1920 下画布 x=250、boost 锚在 134 画布外);
+    // 只看尺寸发现不了这种漂移, 带上 offset 后下一 tick 自愈重锚。
     const stage = $('stage');
     const canvasEl = document.querySelector<HTMLCanvasElement>('#game canvas');
-    const sizeKey = `${stage.clientWidth}x${stage.clientHeight}|${canvasEl?.clientWidth ?? 0}x${canvasEl?.clientHeight ?? 0}`;
+    const sizeKey = `${stage.clientWidth}x${stage.clientHeight}|${canvasEl?.clientWidth ?? 0}x${canvasEl?.clientHeight ?? 0}@${canvasEl?.offsetLeft ?? 0},${canvasEl?.offsetTop ?? 0}`;
     if (sizeKey !== this.stageSize && this.layoutOverlays()) this.stageSize = sizeKey;
 
     const shop = $('page-shop');
@@ -1225,10 +1274,98 @@ export class Hud {
   }
 
   // ---------- 反馈 ----------
+  /** 大时刻 DOM 爆发层（场景横幅之外的量级放大）：档位越高，金币/星星雨越密、
+   *  波次越多、大字越大、闪光越强、停留越久。全层 pointer-events:none 穿透，
+   *  350ms 后任意点按可跳过且点按照常结算；减动效时只留大字。 */
+  grandFx(tier: number, glyphs: string[], label = ''): void {
+    const t = Math.min(5, Math.max(1, Math.round(tier)));
+    if (!document.getElementById('grand-fx-style')) {
+      const style = document.createElement('style');
+      style.id = 'grand-fx-style';
+      style.textContent = `
+        #grand-fx{position:fixed;inset:0;z-index:88;pointer-events:none;overflow:hidden}
+        #grand-fx.out{opacity:0;transition:opacity .25s}
+        #grand-fx .gf-flash{position:absolute;inset:0;
+          background:radial-gradient(ellipse at 50% 38%,rgba(255,226,160,var(--gf-a,.35)),rgba(255,226,160,0) 70%);
+          animation:gfFlash .9s ease-out forwards}
+        @keyframes gfFlash{from{opacity:1}to{opacity:0}}
+        #grand-fx .gf-rain{position:absolute;top:-8vh;animation:gfFall linear forwards;
+          text-shadow:0 3px 10px rgba(160,110,10,.55)}
+        @keyframes gfFall{to{transform:translate(var(--gf-dx,0),118vh) rotate(var(--gf-rot,540deg))}}
+        #grand-fx .gf-label{position:absolute;left:50%;transform:translateX(-50%);
+          font-weight:900;color:#c9931a;white-space:nowrap;font-variant-numeric:tabular-nums;
+          text-shadow:0 3px 0 #fff3d6,0 8px 28px rgba(201,147,26,.65);
+          animation:gfLabel 2.2s ease both}
+        @keyframes gfLabel{0%{opacity:0;transform:translateX(-50%) scale(.4)}
+          18%{opacity:1;transform:translateX(-50%) scale(1.18)}
+          30%{transform:translateX(-50%) scale(1)}82%{opacity:1}
+          100%{opacity:0;transform:translateX(-50%) translateY(-26px) scale(1)}}
+        @media (prefers-reduced-motion:reduce){#grand-fx .gf-rain{display:none}}`;
+      document.head.append(style);
+    }
+    document.getElementById('grand-fx')?.remove();
+    const el = document.createElement('div');
+    el.id = 'grand-fx';
+    el.dataset.tier = String(t);
+    const flash = document.createElement('div');
+    flash.className = 'gf-flash';
+    flash.style.setProperty('--gf-a', String(0.18 + t * 0.09));
+    el.append(flash);
+    // 连锁雨：波次随档位增加（1 档一波小雨，5 档三波暴雨），单波密度与字号同步放大
+    const waves = t >= 5 ? 3 : t >= 3 ? 2 : 1;
+    for (let w = 0; w < waves; w++) {
+      const count = 14 + t * 10;
+      for (let i = 0; i < count; i++) {
+        const p = document.createElement('span');
+        p.className = 'gf-rain';
+        p.textContent = glyphs[(i + w) % glyphs.length];
+        p.style.left = `${Math.random() * 100}vw`;
+        p.style.fontSize = `${16 + t * 4 + Math.random() * (10 + t * 4)}px`;
+        p.style.setProperty('--gf-dx', `${Math.round(Math.random() * 120 - 60)}px`);
+        p.style.setProperty('--gf-rot', `${Math.round(360 + Math.random() * 540)}deg`);
+        p.style.animationDuration = `${1.5 + Math.random() * 1.3 - t * 0.08}s`;
+        p.style.animationDelay = `${w * 0.4 + Math.random() * 0.3}s`;
+        el.append(p);
+      }
+    }
+    if (label) {
+      const lab = document.createElement('div');
+      lab.className = 'gf-label';
+      lab.textContent = label;
+      lab.style.fontSize = `min(${34 + t * 11}px,${9 + t * 2.2}vw)`;
+      // 大字落在舞台下沿，不盖场景大横幅（舞台中部）
+      const stage = document.getElementById('stage')?.getBoundingClientRect();
+      lab.style.top = stage ? `${Math.max(120, stage.bottom - 64)}px` : '52vh';
+      el.append(lab);
+    }
+    document.body.append(el);
+    let dismissed = false;
+    const dismiss = () => {
+      if (dismissed) return;
+      dismissed = true;
+      document.removeEventListener('pointerdown', dismiss, true);
+      el.classList.add('out'); setTimeout(() => el.remove(), 280);
+    };
+    setTimeout(() => { if (el.isConnected) document.addEventListener('pointerdown', dismiss, true); }, 350);
+    setTimeout(dismiss, 1900 + t * 420);
+  }
+
+  /** 弹窗开启瞬间点击保护：400ms 内遮罩 pointer-events 穿透——玩家为底层按钮
+   *  发起的点按落回底层照常结算，不被刚弹出的弹窗抢走/误关；400ms 后恢复拦截。
+   *  Playwright 真点会等命中恢复后才落点，不受影响。 */
+  private guardOverlay(el: HTMLElement): void {
+    this.overlayGuardUntil = Date.now() + 400;
+    el.style.pointerEvents = 'none';
+    setTimeout(() => { el.style.pointerEvents = ''; }, 400);
+  }
+
   /** 雇猫翻盘演出：全屏非阻塞横幅 + 自动收入从旧值跳到新值（数字滚动），
    *  速率药丸同步 bump。首雇文案更重；2.6 秒自动退场，不挡点按。 */
   hireCelebration(beforeRate: number, afterRate: number, first: boolean): void {
-    this.celebratingUntil = Date.now() + 3200; // 演出+淡出期间 toast 排队，不叠层
+    // 量级分档：雇后自动速率越高（中后期经理），猫/横幅越大、彩带+金币雨越密、停留越久
+    const tier = Math.min(5, tierForAmount(afterRate * 60, first ? 2 : 1) + (first ? 0 : 0));
+    const holdMs = 2300 + tier * 380;
+    this.celebratingUntil = Date.now() + holdMs + 520; // 演出+淡出期间 toast 排队，不叠层
     document.getElementById('hire-celebrate')?.remove();
     if (!document.getElementById('hire-celebrate-style')) {
       const style = document.createElement('style');
@@ -1260,10 +1397,16 @@ export class Hud {
     el.querySelector('.hc-title')!.textContent =
       this.t(first ? 'hire.celebrate.first' : 'hire.celebrate.title');
     el.querySelector('.hc-sub')!.textContent = this.t('hire.celebrate.sub');
+    el.dataset.tier = String(tier);
+    (el.querySelector('.hc-cat') as HTMLElement).style.fontSize = `${68 + tier * 13}px`;
+    (el.querySelector('.hc-title') as HTMLElement).style.fontSize =
+      `min(${28 + tier * 4}px,${6.4 + tier * 0.7}vw)`;
+    (el.querySelector('.hc-rate') as HTMLElement).style.fontSize =
+      `min(${26 + tier * 4}px,${6 + tier * 0.7}vw)`;
     document.body.append(el);
-    // DOM 彩带雨铺满全屏（场景层另有粒子+震屏，两层一起才够量级）
+    // DOM 彩带雨铺满全屏（场景层另有粒子+震屏，两层一起才够量级）；密度随档位涨
     const confettiColors = ['#d98a94', '#f5c542', '#8aa873', '#c96f4a', '#dfa94e', '#fff3d6'];
-    for (let i = 0; i < 42; i++) {
+    for (let i = 0; i < 26 + tier * 16; i++) {
       const p = document.createElement('span');
       p.className = 'hc-confetti';
       p.style.left = `${Math.random() * 100}vw`;
@@ -1293,7 +1436,9 @@ export class Hud {
       el.classList.add('out'); setTimeout(() => el.remove(), 480);
     };
     setTimeout(() => { if (el.isConnected) document.addEventListener('pointerdown', dismiss, true); }, 350);
-    setTimeout(dismiss, 2800);
+    setTimeout(dismiss, holdMs);
+    // 3 档起追加连锁金币雨（横幅之外的量级层），与横幅同可跳过、穿透不挡操作
+    if (tier >= 3) this.grandFx(tier - 1, ['🪙', '🐾', '⭐']);
   }
   floater(x: number, y: number, text: string, big = false): void {
     if (/\+0(?![\d.])/.test(text)) return; // +0 飘字消灭
@@ -1301,11 +1446,20 @@ export class Hud {
     const el = document.createElement('div');
     el.className = 'floater';
     el.textContent = text;
-    if (big) el.style.fontSize = '34px';
+    // 飘字规模随金额量级涨：中后期大额一击字号/光晕明显大于首局小钱
+    const tier = tierForAmount(parseAmount(text), big ? 2 : 1);
+    el.dataset.tier = String(tier);
+    el.style.fontSize = `${Math.min(56, (big ? 28 : 21) + tier * 5)}px`;
+    if (tier >= 3) el.style.textShadow = '0 2px 0 #fff3d6,0 0 18px rgba(245,197,66,.95),0 6px 22px rgba(160,110,10,.6)';
     el.style.left = `${x + (Math.random() * 36 - 18)}px`;
     el.style.top = `${y - 10}px`;
     stage.append(el);
-    setTimeout(() => el.remove(), 980);
+    setTimeout(() => el.remove(), 980 + tier * 90);
+    // 大额暴击/连击追加金币雨（限频 900ms，防连点刷爆）
+    if (big && tier >= 3 && Date.now() - this.lastRainAt > 900) {
+      this.lastRainAt = Date.now();
+      this.grandFx(Math.min(4, tier - 1), ['🪙', '✨', '⭐']);
+    }
   }
   flyCoin(fromX: number, fromY: number): void {
     const target = $('coin-pill').getBoundingClientRect();
@@ -1328,7 +1482,8 @@ export class Hud {
   }
   /** 演出退场等待：墙钟到期但淡出 DOM 还在（卡顿下定时器滞后）也继续排队。 */
   private celebrateWait(): number {
-    const domWait = document.getElementById('hire-celebrate') ? 220 : 0;
+    // 横幅 DOM 还在（含淡出）就继续等它真退场，不在半遮状态下放 toast 出来
+    const domWait = document.getElementById('hire-celebrate') ? 420 : 0;
     return Math.max(this.celebratingUntil - Date.now(), domWait);
   }
   toast(text: string, urgent = false): void {
@@ -1361,13 +1516,20 @@ export class Hud {
     const text = this.toastQueue.shift();
     if (text) this.urgentToasts.delete(text);
     const el = $('toast');
-    if (!text) { this.toastShowing = false; el.classList.remove('on'); return; }
+    if (!text) {
+      this.toastShowing = false;
+      el.classList.remove('on', 'below-celebrate');
+      return;
+    }
     this.toastShowing = true;
     el.textContent = text;
+    // 紧急 toast 撞上演出横幅：移到底部完全避开横幅区（z 已升至横幅之上），不半遮
+    el.classList.toggle('below-celebrate',
+      Boolean(document.getElementById('hire-celebrate')) || Date.now() < this.celebratingUntil);
     el.classList.add('on');
     clearTimeout(this.toastTimer);
     this.toastTimer = window.setTimeout(() => {
-      el.classList.remove('on');
+      el.classList.remove('on', 'below-celebrate');
       window.setTimeout(() => this.nextToast(), 180);
     }, 2400);
   }
@@ -1384,6 +1546,10 @@ export class Hud {
     b.querySelector('.b-desc')!.textContent = desc;
     b.querySelector('.b-count')!.textContent = countText;
     b.classList.add('on');
+    // 事件收益量级分档：大额 VIP/大单追加金币雨，小额只出横幅不吵
+    const amt = parseAmount(desc);
+    const tier = tierForAmount(amt, 1);
+    if (amt > 0 && tier >= 3) this.grandFx(tier - 1, ['🪙', '⭐', '✨'], `+${fmt(amt)} 🪙`);
   }
   bannerCount(text: string): void { $('banner').querySelector('.b-count')!.textContent = text; }
   setEventTimer(text: string): void {
@@ -1482,6 +1648,7 @@ export class Hud {
     sec.textContent = opts.secondary ?? '';
     sec.style.display = opts.secondary ? '' : 'none';
     $('modal-overlay').classList.add('on');
+    this.guardOverlay($('modal-overlay')); // 开启瞬间不抢玩家为底层发起的点按
     return new Promise((resolve) => { this.modalResolve = resolve; });
   }
   /** 专精二选一 / 天赋三选一：点卡即选；也可稍后再选（不丢失，稍后重弹）。 */
@@ -1493,8 +1660,16 @@ export class Hud {
     // 等待期间玩家照常点按/买站，操作不被挡。
     while (Date.now() - this.lastPrestigeAt < 2400)
       await new Promise((r) => setTimeout(r, 300));
+    // 雇猫演出横幅退场后再弹选择卡，不让横幅压在卡片上（上限 4s 防饿死）
+    const celebDeadline = Date.now() + 4000;
+    while (document.getElementById('hire-celebrate') && Date.now() < celebDeadline)
+      await new Promise((r) => setTimeout(r, 300));
     while (document.querySelector('#modal-overlay.on'))
       await new Promise((r) => setTimeout(r, 400));
+    // 玩家连点中不硬弹选择卡抢点击：等 600ms 停手再开（上限 2.5s 防饿死）
+    const idleDeadline = Date.now() + 2500;
+    while (performance.now() - this.lastInputAt < 600 && Date.now() < idleDeadline)
+      await new Promise((r) => setTimeout(r, 120));
     $('choice-ico').textContent = opts.icon;
     $('choice-title').textContent = opts.title;
     $('choice-body').textContent = opts.body;
@@ -1571,6 +1746,12 @@ export class Hud {
               type: 'grand', kind: opts.dilemma ? 'dilemma' : 'choice',
               icon: o.icon, name: o.name,
             });
+            // 量级分档：按收益文案金额 / 当前速率一分钟产出取大者，中后期抉择暴雨级
+            const amt = Math.max(parseAmount(o.gain ?? ''), parseAmount(o.cost ?? ''),
+              (this.lastView?.perSecondCalm ?? 0) * 60);
+            const tier = tierForAmount(amt, 2);
+            this.celebratingUntil = Math.max(this.celebratingUntil, Date.now() + 1600 + tier * 300);
+            this.grandFx(tier, [o.icon, '🪙', '⭐', '✨']);
             resolve(o.id);
           }, 380);
         };
@@ -1580,6 +1761,7 @@ export class Hud {
       }
       $('choice-overlay').classList.toggle('dilemma', Boolean(opts.dilemma));
       $('choice-overlay').classList.add('on');
+      this.guardOverlay($('choice-overlay')); // 开启瞬间不抢点击，卡片 400ms 后可点
     });
   }
   /** 抉择事件非强制入口：小药丸挂舞台右下，点开才弹二选一；暂缓后由 main 定时再挂。 */

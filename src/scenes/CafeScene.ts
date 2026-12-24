@@ -21,8 +21,8 @@ const COIN_TARGET = { x: 300, y: 34 }; // 飞向顶部计数器方向
 // combo 放画面中央偏上：左上是 DOM 广告按钮（z-index 永远压 canvas），放那必被遮一半
 const COMBO_Y = 166;
 // 站点摊位排在柜台前一排（顾客队列前面一层），等级越高摊位越大
-const STATION_Y = 430; // 柜台后一排，顾客队列挡不住摊位成长
-const stationXOf = (i: number) => W * (0.1 + i * 0.114);
+const STATION_Y = 496; // 摊位柜台基线：场景中段一整排，顾客在前景排队、摊位在身后经营
+const stationXOf = (i: number) => 68 + i * 117.7; // 8 摊位铺满 960 宽，间距≈摊宽不重叠
 const tierOf = (level: number) => Math.min(4, Math.floor(level / 5)); // 每 5 级外观升一档
 
 interface Guest {
@@ -37,8 +37,10 @@ interface StaffCat {
 }
 interface StationParts {
   c: Phaser.GameObjects.Container; img: Phaser.GameObjects.Image;
-  decor: Phaser.GameObjects.Graphics; sign: Phaser.GameObjects.Text;
-  level: number; tier: number; owned: boolean;
+  decor: Phaser.GameObjects.Graphics; front: Phaser.GameObjects.Graphics;
+  sign: Phaser.GameObjects.Text; cat: Phaser.GameObjects.Container;
+  catImg: Phaser.GameObjects.Image;
+  level: number; tier: number; owned: boolean; manager: boolean; next: boolean;
 }
 
 export class CafeScene extends Phaser.Scene {
@@ -103,6 +105,8 @@ export class CafeScene extends Phaser.Scene {
   } | null = null;
   private coinPool: Phaser.GameObjects.Image[] = [];
   private floaterPool: Phaser.GameObjects.Text[] = [];
+  private outputs = new Map<string, string>(); // 站点产出文案（DOM s-meta），产出飘字用
+  private prodCursor = 0;
   private onPointerDown = (e: PointerEvent): void => this.judgeTap(e);
 
   constructor() { super('cafe'); }
@@ -131,6 +135,14 @@ export class CafeScene extends Phaser.Scene {
           && this.textures.get(key).key !== '__MISSING') {
           parts.img.setTexture(key);
           parts.level = -1; // 强制 drawStation 按真图尺寸重排
+        }
+      }
+      for (const [i, id] of STATION_IDS.entries()) {
+        const parts = this.stationParts.get(id);
+        const key = `cat-manager-${(i % 4) + 1}`;
+        if (parts && this.textures.exists(key) && this.textures.get(key).key !== '__MISSING') {
+          parts.catImg.setTexture(key);
+          this.fitHeight(parts.catImg, 78);
         }
       }
       this.layoutStations();
@@ -222,6 +234,21 @@ export class CafeScene extends Phaser.Scene {
         if (!ids.length) return;
         const c = this.stationSprites.get(ids[Math.floor(Math.random() * ids.length)]);
         if (c) this.sparkEmitter.explode(2, c.x, c.y - 86);
+      },
+    });
+    // 产出飘字：有经理的摊位轮流冒 +产出/秒（1.5s 一次、池内可见<4 才冒，不刷屏）
+    this.time.addEvent({
+      delay: 1500, loop: true,
+      callback: () => {
+        const ids = STATION_IDS.filter((id) => this.managers.has(id) && this.owned.has(id));
+        if (!ids.length) return;
+        if (this.floaterPool.filter((f) => f.visible).length >= 4) return;
+        const id = ids[this.prodCursor++ % ids.length];
+        const c = this.stationSprites.get(id);
+        if (!c) return;
+        const out = this.outputs.get(id);
+        this.floater(c.x, STATION_Y - 168, out ? `+${out} 🪙` : '🪙', 22, '#ffd75d');
+        this.sparkEmitter.explode(1, c.x, STATION_Y - 120);
       },
     });
     // 等级/收入从商店 DOM 读（sync 事件只带 owned/managers）：摊位外观与客流据此长
@@ -558,9 +585,9 @@ export class CafeScene extends Phaser.Scene {
   private makeAmbient(): void {
     const spots = [
       { x: 88, y: 574, s: 0.58 }, { x: 874, y: 574, s: 0.58 },
-      { x: 158, y: 492, s: 0.5 }, { x: 806, y: 492, s: 0.5 },
+      { x: 140, y: 566, s: 0.5 }, { x: 824, y: 566, s: 0.5 },
       { x: 262, y: 566, s: 0.54 }, { x: 700, y: 566, s: 0.54 },
-      { x: 482, y: 498, s: 0.48 },
+      { x: 482, y: 540, s: 0.44 },
     ];
     spots.forEach((p, i) => {
       const c = this.add.container(p.x, p.y).setDepth(14).setVisible(false);
@@ -629,8 +656,8 @@ export class CafeScene extends Phaser.Scene {
     const tables: { x: number; y: number }[] = [];
     if (this.owned.size >= 2) tables.push({ x: 88, y: 574 });
     if (this.owned.size >= 4) tables.push({ x: 874, y: 574 });
-    if (this.owned.size >= 6) tables.push({ x: 158, y: 492 }, { x: 806, y: 492 });
-    if (this.owned.size >= 8) tables.push({ x: 482, y: 498 });
+    if (this.owned.size >= 6) tables.push({ x: 140, y: 566 }, { x: 824, y: 566 });
+    if (this.owned.size >= 8) tables.push({ x: 482, y: 540 });
     for (const t of tables) {
       g.fillStyle(0x8a5a3b, 1);
       g.fillRoundedRect(t.x - 52, t.y - 34, 18, 40, 6);
@@ -845,6 +872,8 @@ export class CafeScene extends Phaser.Scene {
     let changed = false;
     STATION_IDS.forEach((id, i) => {
       const text = metas[i]?.textContent ?? '';
+      const om = text.match(/·\s*([\d.]+[KMBTQ]?)\/(?:sec|秒)/);
+      if (om) this.outputs.set(id, `${om[1]}/${this.zh() ? '秒' : 's'}`);
       const m = text.match(/Lv\.(\d+)|(\d+)\s*级/);
       const level = m ? Number(m[1] ?? m[2]) : 0;
       const prev = this.levels.get(id) ?? 0;
@@ -1308,7 +1337,7 @@ export class CafeScene extends Phaser.Scene {
   }
 
   private makeOwner(): void {
-    const { c, img } = this.makeCatContainer('cat-owner', 0, 198, '☕');
+    const { c, img } = this.makeCatContainer('cat-owner', 0, 164, '☕');
     c.setPosition(W * 0.6, H * 0.76).setDepth(19);
     this.owner = c; this.ownerImg = img;
     const stroll = () => {
@@ -1432,8 +1461,9 @@ export class CafeScene extends Phaser.Scene {
     });
   }
 
-  // ---------- 站点摊位（成长可见：每 5 级变大一档） ----------
+  // ---------- 站点摊位（经营做进场景：开站长摊位、雇经理猫上岗、产出飘字） ----------
   private layoutStations(): void {
+    const nextId = STATION_IDS.find((id) => !this.owned.has(id));
     STATION_IDS.forEach((id, i) => {
       let parts = this.stationParts.get(id);
       if (!parts) {
@@ -1441,19 +1471,38 @@ export class CafeScene extends Phaser.Scene {
           ? `station-${id}` : `station-fallback-${id}`;
         const decor = this.add.graphics();
         const img = this.add.image(0, 0, key);
+        // 摊位猫店员：雇经理后站在柜台后忙碌（ bobbing + 倾斜），未雇不出现
+        const catImg = this.add.image(0, -39, this.catKey(`cat-manager-${(i % 4) + 1}`, i + 1));
+        this.fitHeight(catImg, 78);
+        const toque = this.add.graphics();
+        toque.fillStyle(0xffffff, 1);
+        toque.fillCircle(-13, -80, 12); toque.fillCircle(0, -87, 14); toque.fillCircle(13, -80, 12);
+        toque.fillRoundedRect(-19, -79, 38, 12, 5);
+        toque.lineStyle(2.5, OUTLINE, 0.4); toque.strokeRoundedRect(-19, -79, 38, 12, 5);
+        const cat = this.add.container(34, 14, [catImg, toque]).setVisible(false).setScale(0.85);
+        const front = this.add.graphics();
         const sign = this.add.text(0, 0, '', {
-          fontFamily: 'Georgia, serif', fontStyle: 'bold', fontSize: '20px', color: '#fff3d6',
-          backgroundColor: '#8a5a3b', padding: { x: 10, y: 4 },
+          fontFamily: '"PingFang SC", "Microsoft YaHei", Georgia, serif', fontStyle: 'bold',
+          fontSize: '19px', color: '#fff3d6',
+          backgroundColor: '#8a5a3b', padding: { x: 8, y: 3 },
         }).setOrigin(0.5);
-        const c = this.add.container(stationXOf(i), STATION_Y, [decor, img, sign]).setDepth(13);
-        parts = { c, img, decor, sign, level: -1, tier: -1, owned: false };
+        const c = this.add.container(stationXOf(i), STATION_Y,
+          [decor, img, cat, front, sign]).setDepth(13);
+        parts = {
+          c, img, decor, front, sign, cat, catImg,
+          level: -1, tier: -1, owned: false, manager: false, next: false,
+        };
         this.stationParts.set(id, parts);
         this.stationSprites.set(id, c);
       }
       const has = this.owned.has(id);
       const level = has ? Math.max(1, this.levels.get(id) ?? 1) : 0;
-      if (parts.level === level && parts.owned === has) return;
+      const manager = has && this.managers.has(id);
+      const next = id === nextId;
+      if (parts.level === level && parts.owned === has
+        && parts.manager === manager && parts.next === next) return;
       parts.level = level; parts.owned = has; parts.tier = tierOf(level);
+      parts.manager = manager; parts.next = next;
       this.drawStation(id, parts);
     });
     this.layoutCats();
@@ -1461,40 +1510,62 @@ export class CafeScene extends Phaser.Scene {
   }
 
   private drawStation(id: StationId, p: StationParts): void {
-    const { decor: g, img, sign, c } = p;
+    const { decor: g, front: fg, img, sign, c, cat } = p;
     const tier = p.tier;
-    g.clear();
-    if (!p.owned) { // 未解锁：灰色小剪影，不抢戏
-      this.fitHeight(img, 62);
-      img.setPosition(0, -14).setAlpha(0.22).setTint(0xbfb3a4);
-      sign.setVisible(false);
-      c.setDepth(12);
+    g.clear(); fg.clear();
+    this.tweens.killTweensOf(sign);
+    sign.setScale(1);
+    // 地面影子：摊位落在地板上，不飘
+    g.fillStyle(0x5a3a20, 0.22); g.fillEllipse(0, 48, 116, 20);
+    if (!p.owned) {
+      // 未开：空位虚线框 + 剪影；下一个要开的金框脉冲招牌写明名字
+      const hot = p.next;
+      this.fitHeight(img, 104);
+      img.setPosition(0, -52).setAlpha(hot ? 0.68 : 0.46)
+        .setTint(hot ? 0xd8c8a8 : 0x9a8a76);
+      cat.setVisible(false);
+      g.fillStyle(0xfff8ee, hot ? 0.34 : 0.2);
+      g.fillRoundedRect(-54, -112, 108, 156, 14);
+      g.lineStyle(5, hot ? 0xf5c542 : 0xa9744f, hot ? 1 : 0.7);
+      for (let x = -52; x < 52; x += 16) { // 虚线框（上下边）
+        g.lineBetween(x, -112, x + 9, -112);
+        g.lineBetween(x, 44, x + 9, 44);
+      }
+      for (let y = -112; y < 44; y += 16) { // 虚线框（左右边）
+        g.lineBetween(-54, y, -54, y + 9);
+        g.lineBetween(54, y, 54, y + 9);
+      }
+      sign.setVisible(true)
+        .setText(hot
+          ? `${STATION_VISUAL[id].emoji} ${t(`station.${id}.name`)}`
+          : STATION_VISUAL[id].emoji)
+        .setFontSize(hot ? 19 : 20)
+        .setBackgroundColor(hot ? '#b5524a' : '#8a5a3b')
+        .setPosition(0, 26);
+      if (hot) {
+        this.tweens.add({
+          targets: sign, scale: 1.14, duration: 520, yoyo: true, repeat: -1,
+          ease: 'Sine.easeInOut',
+        });
+      }
+      c.setDepth(hot ? 13.5 : 12);
       return;
     }
-    const imgH = 98 + tier * 18; // Lv1≈98 → Lv20+≈170，截图对比明显
-    const stallW = 100 + tier * 16;
-    const topY = 16 - imgH;
+    const imgH = 118 + tier * 14; // Lv1≈118 → Lv20+≈174，手机上也看得清成长
+    const stallW = 102 + tier * 2;
+    const topY = 8 - imgH;
     img.clearTint().setAlpha(1);
     this.fitHeight(img, imgH);
-    img.setPosition(0, 16 - imgH / 2);
+    img.setPosition(-8, 8 - imgH / 2);
     c.setDepth(13 + tier * 0.2);
-    // 柜台底座
-    g.fillStyle(0x8a5a3b, 1);
-    g.fillRoundedRect(-stallW / 2, 12, stallW, 30, 8);
-    g.fillStyle(0xa9744f, 1);
-    g.fillRoundedRect(-stallW / 2 - 4, 6, stallW + 8, 14, 7);
-    g.fillStyle(0xfff3d6, 0.35);
-    for (let k = 0; k < 3 + tier; k++) {
-      g.fillRect(-stallW / 2 + 10 + k * ((stallW - 20) / (2 + tier)), 24, 12, 12);
-    }
     // 支柱（1 档起）+ 遮阳棚（条纹 + 波浪边）
     if (tier >= 1) {
       g.fillStyle(0x6b4a2f, 1);
-      g.fillRect(-stallW / 2 + 2, topY - 6, 7, imgH - 4);
-      g.fillRect(stallW / 2 - 9, topY - 6, 7, imgH - 4);
+      g.fillRect(-stallW / 2 + 1, topY - 4, 7, imgH);
+      g.fillRect(stallW / 2 - 8, topY - 4, 7, imgH);
     }
-    const awnY = topY - 16;
-    const awnW = stallW + 18;
+    const awnY = topY - 18;
+    const awnW = stallW + 14;
     const stripes = 6 + tier;
     for (let k = 0; k < stripes; k++) {
       g.fillStyle(k % 2 ? 0xfff3d6 : STATION_VISUAL[id].color, 1);
@@ -1504,7 +1575,7 @@ export class CafeScene extends Phaser.Scene {
     }
     g.lineStyle(3, 0x8a5a3b, 0.65);
     g.lineBetween(-awnW / 2, awnY, awnW / 2, awnY);
-    // 灯串（2 档起，档越高灯越多）
+    // 灯串（2 档起）
     if (tier >= 2) {
       const bulbs = 4 + tier * 2;
       g.lineStyle(2.5, 0x8a5a3b, 0.8);
@@ -1514,9 +1585,9 @@ export class CafeScene extends Phaser.Scene {
       g.lineTo(awnW / 2, awnY + 26);
       g.strokePath();
       for (let k = 0; k <= bulbs; k++) {
-        const t = k / bulbs;
-        const x = -awnW / 2 + t * awnW;
-        const y = awnY + 26 + Math.sin(t * Math.PI) * 16;
+        const tt = k / bulbs;
+        const x = -awnW / 2 + tt * awnW;
+        const y = awnY + 26 + Math.sin(tt * Math.PI) * 16;
         g.fillStyle(0xffd75d, 0.45); g.fillCircle(x, y + 6, 11);
         g.fillStyle(k % 2 ? 0xf2a7bb : 0xffd75d, 1); g.fillCircle(x, y + 6, 6);
       }
@@ -1524,25 +1595,45 @@ export class CafeScene extends Phaser.Scene {
     // 星星点缀（3 档起）+ 金边（4 档）
     if (tier >= 3) {
       g.fillStyle(0xffd75d, 1);
-      for (const sx of [-stallW / 2 - 6, stallW / 2 + 6]) {
+      for (const sx of [-stallW / 2 - 4, stallW / 2 + 4]) {
         const pts: { x: number; y: number }[] = [];
         for (let k = 0; k < 10; k++) {
           const r = k % 2 ? 6 : 14;
           const a = -Math.PI / 2 + (k * Math.PI) / 5;
-          pts.push({ x: sx + Math.cos(a) * r, y: topY + 26 + Math.sin(a) * r });
+          pts.push({ x: sx + Math.cos(a) * r, y: topY + 30 + Math.sin(a) * r });
         }
         g.fillPoints(pts, true);
       }
     }
     if (tier >= 4) {
       g.lineStyle(5, 0xf5c542, 1);
-      g.strokeRoundedRect(-stallW / 2 - 8, awnY - 34, stallW + 16, imgH + 62, 18);
+      g.strokeRoundedRect(-stallW / 2 - 7, awnY - 30, stallW + 14, imgH + 78, 18);
     }
-    // 招牌：emoji + 等级（按语言），挂柜台下方不遮挡摊位与相邻站点
+    // 猫店员上岗：柜台后右侧忙碌 bobbing；没经理柜台后是空的，一眼看出差在哪
+    cat.setVisible(p.manager);
+    this.tweens.killTweensOf(cat);
+    if (p.manager) {
+      cat.setPosition(34, 14).setRotation(0);
+      this.tweens.add({
+        targets: cat, y: 6, rotation: 0.06, duration: 460, yoyo: true, repeat: -1,
+        ease: 'Sine.easeInOut',
+      });
+    }
+    // 柜台前板（盖住猫下半身 = 站在柜台后）+ 招牌挂前板
+    fg.fillStyle(0x8a5a3b, 1);
+    fg.fillRoundedRect(-stallW / 2, 10, stallW, 38, 8);
+    fg.fillStyle(0xa9744f, 1);
+    fg.fillRoundedRect(-stallW / 2 - 4, 4, stallW + 8, 14, 7);
+    fg.fillStyle(0xfff3d6, 0.3);
+    for (let k = 0; k < 3 + tier; k++) {
+      fg.fillRect(-stallW / 2 + 8 + k * ((stallW - 16) / (2 + tier)), 34, 11, 9);
+    }
+    // 招牌挂遮阳棚上方：顾客排队挡不住等级，一眼看清每摊经营到哪
     sign.setVisible(true)
-      .setText(`${STATION_VISUAL[id].emoji} ${t('shop.level', { n: p.level })}`)
-      .setFontSize(17 + tier * 2)
-      .setPosition(0, 58);
+      .setText(`${STATION_VISUAL[id].emoji} ${t('shop.level', { n: p.level })}${p.manager ? ' 🐾' : ''}`)
+      .setFontSize(18 + tier)
+      .setBackgroundColor('#8a5a3b')
+      .setPosition(0, awnY - 17);
   }
 
   private onFx(e: FxEvent): void {
@@ -1551,7 +1642,7 @@ export class CafeScene extends Phaser.Scene {
         this.decorStage = -1;
         this.refreshDecor();
         for (const [id, parts] of this.stationParts) {
-          if (parts.owned) this.drawStation(id as StationId, parts);
+          this.drawStation(id as StationId, parts);
         }
         this.drawCombo(true);
         this.renderPartyPill();

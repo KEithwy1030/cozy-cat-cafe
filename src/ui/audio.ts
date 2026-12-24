@@ -450,12 +450,52 @@ function meow(delay = 0, gain = 0.14): void {
   osc.stop(t0 + dur + 0.05); vib.stop(t0 + dur + 0.05);
 }
 
-export function playSfx(name: SfxName | string): void {
+/** 爽感量级档 1–5：默认按当前收入强度（setMusicIntensity 的 log 速率）自动分档，
+ *  中后期大时刻音效层数/雨声密度/尾巴长度随量级涨；调用方也可显式传 tier。 */
+export function sfxTier(explicit?: number): number {
+  if (explicit !== undefined && Number.isFinite(explicit))
+    return Math.min(5, Math.max(1, Math.round(explicit)));
+  const I = Math.max(intensity, intensityCur);
+  return I < 0.25 ? 1 : I < 0.45 ? 2 : I < 0.65 ? 3 : I < 0.85 ? 4 : 5;
+}
+/** 连锁金币雨声：档位越高枚数越多、声像越宽、持续越久（分波落下）。 */
+function coinRain(tier: number, baseMidi = 84, delay = 0.3): void {
+  const count = 4 + tier * 5;
+  for (let i = 0; i < count; i++) {
+    const wave = Math.floor(i / Math.max(4, tier * 3));
+    coinNote(baseMidi + PENTA[Math.floor(Math.random() * PENTA.length)],
+      delay + wave * 0.45 + Math.random() * 0.5, 0.035 + tier * 0.008);
+  }
+}
+/** 星星闪烁层：高音正弦洒落，档位越高越密越亮。 */
+function starSparkle(tier: number, delay = 0): void {
+  const count = 6 + tier * 7;
+  for (let i = 0; i < count; i++) {
+    tone({
+      from: midiHz(88 + PENTA[Math.floor(Math.random() * PENTA.length)] + (Math.random() < 0.3 ? 12 : 0)),
+      dur: rand(0.5, 1.1), gain: rand(0.015, 0.03 + tier * 0.008),
+      delay: delay + Math.pow(Math.random(), 1.3) * (0.7 + tier * 0.35),
+      jitter: 0.006, verb: 0.9, echo: 0.25, pan: rand(-0.7, 0.7),
+    });
+  }
+}
+/** 暖和弦 swell 打底：档位越高音越多、尾巴越长。 */
+function swellChord(tier: number, root = 53): void {
+  const notes = [0, 4, 7, 11, 14, 19].slice(0, 2 + tier);
+  notes.forEach((off, i) => tone({
+    type: 'triangle', from: midiHz(root + off), dur: 1.4 + tier * 0.45,
+    gain: 0.035 + tier * 0.006, delay: i * 0.09, attack: 0.3,
+    jitter: 0.003, lowpass: 1600, verb: 0.85,
+  }));
+}
+
+export function playSfx(name: SfxName | string, tierArg?: number): void {
   if (!started || !ctx || sfxMuted) return;
   const now = performance.now();
   const minGap = name === 'tap' || name === 'coin' ? 35 : 90;
   if (now - (lastPlayed.get(name) ?? 0) < minGap) return;
   lastPlayed.set(name, now);
+  const tier = sfxTier(tierArg);
 
   switch (name) {
     case 'tap': {
@@ -479,7 +519,9 @@ export function playSfx(name: SfxName | string): void {
       tone({ from: midiHz(91), dur: 0.5, gain: 0.05, delay: 0.18, jitter: 0.006, verb: 0.6 }); // 项圈铃铛
       tone({ from: midiHz(96), dur: 0.45, gain: 0.035, delay: 0.3, jitter: 0.006, verb: 0.6 });
       [72, 76, 79, 84].forEach((m, i) => rhodesLike(m, 0.12 + i * 0.09, 0.075));
-      for (let i = 0; i < 6; i++) coinNote(84 + PENTA[i % 5], 0.35 + i * 0.07, 0.06);
+      coinRain(tier, 84, 0.35); // 经理量级越大金币雨越密
+      if (tier >= 3) { swellChord(tier, 48); meow(0.8, 0.08); }
+      if (tier >= 4) starSparkle(tier, 0.4);
       break;
     case 'cat':
       meow(0, 0.13);
@@ -494,23 +536,19 @@ export function playSfx(name: SfxName | string): void {
       for (let i = 0; i < 4; i++) {
         tone({ from: midiHz(91 + PENTA[i]), dur: 0.4, gain: 0.025, delay: 0.3 + i * rand(0.06, 0.11), jitter: 0.008, verb: 0.8, pan: rand(-0.5, 0.5) });
       }
+      // 派对量级：收入规模越大，雨声/闪烁/合唱层越厚（首局保持轻）
+      if (tier >= 2) coinRain(tier, 86, 0.45);
+      if (tier >= 3) { starSparkle(tier, 0.3); meow(0.7, 0.07); }
+      if (tier >= 5) meow(1.15, 0.06);
       break;
     case 'prestige': { // 大时刻 tier3（最重）：低音 swell 打底 + 星星雨 + 金币雨 + 猫合唱
       tone({ type: 'triangle', from: midiHz(41), dur: 2.6, gain: 0.09, attack: 0.25, jitter: 0.002, lowpass: 900, verb: 0.8 });
       tone({ type: 'sine', from: midiHz(53), dur: 2.4, gain: 0.06, attack: 0.3, jitter: 0.002, verb: 0.8 });
-      for (let i = 0; i < 40; i++) {
-        const m = 84 + PENTA[Math.floor(Math.random() * PENTA.length)] + (Math.random() < 0.3 ? 12 : 0);
-        tone({
-          from: midiHz(m), dur: rand(0.5, 1.1), gain: rand(0.02, 0.05),
-          delay: Math.pow(Math.random(), 1.4) * 1.5, jitter: 0.006,
-          verb: 0.9, echo: 0.25, pan: rand(-0.7, 0.7),
-        });
-      }
-      [53, 57, 60, 64, 67, 72].forEach((m, i) => {
-        tone({ type: 'triangle', from: midiHz(m), dur: 2.4, gain: 0.05, delay: i * 0.1, attack: 0.35, jitter: 0.003, lowpass: 1600, verb: 0.8 });
-      });
-      for (let i = 0; i < 10; i++) coinNote(79 + PENTA[i % PENTA.length], 0.5 + i * 0.09, 0.055);
+      starSparkle(Math.max(3, tier), 0); // prestige 保底 3 档，量级越大星雨越久越密
+      swellChord(Math.max(3, tier), 53);
+      coinRain(Math.max(3, tier), 79, 0.5);
       meow(0.55, 0.09); meow(0.95, 0.07); meow(1.35, 0.06);
+      if (tier >= 4) { meow(1.7, 0.055); starSparkle(tier, 1.2); }
       break;
     }
     case 'achievement':
@@ -526,6 +564,8 @@ export function playSfx(name: SfxName | string): void {
         attack: 0.06, jitter: 0.003, lowpass: 2200, verb: 0.7,
       }));
       coinNote(93, 0.42, 0.07);
+      if (tier >= 2) coinRain(tier, 88, 0.5); // 专精/抉择量级随收入放大
+      if (tier >= 4) { swellChord(tier, 57); starSparkle(tier, 0.45); }
       break;
     case 'unlock':
       [65, 72, 77, 84].forEach((m, i) => rhodesLike(m, i * 0.11, 0.08));
@@ -533,9 +573,11 @@ export function playSfx(name: SfxName | string): void {
       break;
     case 'milestone':
       coinNote(84, 0, 0.1); coinNote(88, 0.09, 0.1); coinNote(91, 0.18, 0.11);
+      if (tier >= 3) coinRain(tier - 1, 86, 0.3);
       break;
     case 'offline': // 钱袋到账：低到高三连 + 猫迎接
       [67, 72, 79].forEach((m, i) => coinNote(m, i * 0.12, 0.1));
+      if (tier >= 2) coinRain(tier, 84, 0.4); // 离线大额到账雨声随量级
       meow(0.45, 0.1);
       break;
     case 'error': // 柔和低响 + 轻敲，不惩罚耳朵
