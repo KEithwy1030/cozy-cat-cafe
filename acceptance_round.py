@@ -49,7 +49,7 @@ try:
                                   is_mobile=True, has_touch=True)
         page = ctx.new_page(); page.set_default_timeout(30000)
         page.on('console', lambda m: errors.append(m.text) if m.type == 'error' and 'Failed to load resource' not in m.text else None)
-        page.on('pageerror', lambda e: errors.append(str(e)))
+        page.on('pageerror', lambda e: errors.append(str(e)+' | '+(getattr(e,'stack',None) or '')[:400]))
         page.route('**/*', lambda r: r.abort() if 'supabase.co' in r.request.url else r.continue_())
         t_nav = time.time()
         page.goto(URL + '?lang=zh')
@@ -165,7 +165,7 @@ try:
         def seeded(js):
             c2 = browser.new_context(viewport={'width': 1280, 'height': 900})
             p = c2.new_page(); p.set_default_timeout(30000)
-            p.on('pageerror', lambda e: errors.append(str(e)))
+            p.on('pageerror', lambda e: errors.append(str(e)+' | '+(getattr(e,'stack',None) or '')[:400]))
             p.route('**/*', lambda r: r.abort() if 'supabase.co' in r.request.url else r.continue_())
             p.goto(URL + '?lang=zh'); p.wait_for_selector('#game canvas'); p.wait_for_timeout(900)
             p.add_init_script(f"""try {{ const k='cozy-cat-cafe-save-v1'; const raw=localStorage.getItem(k);

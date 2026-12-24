@@ -286,6 +286,12 @@ export interface GameState {
   dilemmasResolved?: number;
   /** Lifetime picks per route (kept across prestige). */
   dilemmaPicks?: Partial<Record<DilemmaRoute, number>>;
+  /** Cat trait picked after the first hire ('traitSwift' | 'traitLucky'),
+   *  permanent for the run, cleared on prestige. Null/absent = unpicked. */
+  catTrait?: string | null;
+  /** Mini-specialization per station at 10 units ('miniHand' | 'miniCrew'),
+   *  permanent for the run, cleared on prestige. */
+  miniSpecs?: Partial<Record<StationId, string>>;
   /** Consecutive-day visit streak for the welcome-back hook. */
   visitStreakDays?: number;
   /** Day index of the last welcome-back claim (see welcomeBack). */

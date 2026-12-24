@@ -16,6 +16,7 @@ import * as realI18n from './ui/i18n';
 import * as i18nFallback from './ui/i18nFallback';
 import { Game, initSim, usingRealSim } from './ui/simAdapter';
 import { STATION_VISUAL, type StationId } from './assets';
+import { mountDaily } from './ui/daily';
 
 type Mod = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 const i18n: Mod = realI18n as unknown as Mod;
@@ -335,6 +336,7 @@ async function boot(): Promise<void> {
   // ---------- 中后期抉择事件（二选一，可暂缓：先挂药丸不打断） ----------
   let dilemmaSnoozedUntil = 0;
   let dilemmaPillFor = '';
+  let buildAutoShownFor = '';
   type DilemmaOpt = { id: string; icon: string; name: string; desc: string; cost?: string; gain?: string };
   function readDilemma(): { id: string; icon: string; title: string; body: string;
     options: DilemmaOpt[]; resolve: (id: string) => boolean } | null {
@@ -402,16 +404,22 @@ async function boot(): Promise<void> {
     if (Date.now() < dilemmaSnoozedUntil) return;
     const d = readDilemma();
     if (!d) { hud.hideDilemmaPill(); dilemmaPillFor = ''; return; }
-    // 首个抉择自动弹一次让玩家知道有这回事；之后只挂脉冲药丸不打断。
+    // 首个限时抉择自动弹一次让玩家知道有这回事；之后只挂脉冲药丸不打断。
+    // 构筑卡（特质/10级小专精）是本局永久决策，每张都自动弹一次：
+    // 只挂药丸时盲测 5 分钟没人发现小专精（特质已用掉首弹名额）。
     // 弹窗/选择卡/待选专精天赋/派对高潮期先挂药丸，下轮再试自动弹。
     const resolved = Number((game as unknown as Record<string, any>) // eslint-disable-line @typescript-eslint/no-explicit-any
       .state?.dilemmasResolved) || 0;
     const v = gv();
     const busy = choosing || v.talentOffer.length > 0 || v.pendingSpecs.length > 0
-      || (v.partyLeftSec ?? 0) > 0 || document.querySelector('.overlay.on') !== null;
-    if (!isDemo && !params.has('dilemma') && !meta.dilemmaAutoShown
-      && resolved === 0 && !busy) {
+      || (v.partyLeftSec ?? 0) > 0 || document.querySelector('.overlay.on, #daily-overlay.on') !== null;
+    const isBuild = d.id === 'catTrait' || d.id.startsWith('miniSpec-');
+    const wantAuto = !isDemo && !params.has('dilemma') && !busy
+      && ((isBuild && buildAutoShownFor !== d.id)
+        || (!meta.dilemmaAutoShown && resolved === 0));
+    if (wantAuto) {
       meta.dilemmaAutoShown = true;
+      if (isBuild) buildAutoShownFor = d.id;
       dilemmaPillFor = d.id;
       hud.hideDilemmaPill();
       persist();
@@ -425,6 +433,7 @@ async function boot(): Promise<void> {
   async function openDilemma(id: string): Promise<void> {
     const d = readDilemma();
     if (!d || d.id !== id) { dilemmaPillFor = ''; return; }
+    if (d.id === 'catTrait' || d.id.startsWith('miniSpec-')) buildAutoShownFor = d.id;
     const pick = await hud.showChoices({
       icon: d.icon, title: d.title, body: d.body, options: d.options, dilemma: true,
     });
@@ -666,6 +675,13 @@ async function boot(): Promise<void> {
       }
     },
     onGoalComplete: (stageId) => { sfx('milestone'); track('goal_complete', { stage: stageId }); },
+  });
+
+  // 每日回访钩子（daily.ts 自建 DOM；奖励走 grantCoins 公开 API，首局零弹窗）
+  mountDaily({
+    view: gv, grantCoins: (n) => game.grantCoins(n), toast: (m) => hud.toast(m),
+    persist, refresh: () => { hud.render(gv(), boostState()); renderPages(); },
+    streakDays: meta.streakDays, enabled: !isDemo,
   });
 
   // ---------- 里程碑 ----------

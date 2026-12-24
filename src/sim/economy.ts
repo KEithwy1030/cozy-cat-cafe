@@ -168,6 +168,29 @@ export const BALANCE = {
   /** Mid-run path switch cost: max(this, 25% of coins on hand) — it hurts. */
   earlySwitchMinCost: 400,
   earlySwitchCoinFraction: 0.25,
+  /** Build choices (构筑深度): two early permanent-per-run decisions ride
+   *  the dilemma channel (pill + first auto-pop + colored gain line) so
+   *  the first 5 minutes hold real trade-offs, not just purchases.
+   *  1) Cat trait, offered shortly after the first hire: Swift = tap build
+   *     (click up, combo builds 2x, auto taxed); Lucky = idle build
+   *     (auto up incl. guest service, unmanaged self-serve, tap taxed).
+   *  2) Mini-specialization per station at 10 units (ahead of the 25-unit
+   *     spec): Hand = taps feed off that station, its auto taxed;
+   *     Crew = that station's auto surges, no tap feed.
+   *  Both reset on prestige (re-pick every run), cost no coins, and queue
+   *  ahead of regular timed dilemmas. */
+  traitOfferDelaySec: 18,
+  buildChoiceDelaySec: 25,
+  buildChoiceReofferSec: 60,
+  traitSwiftClickMult: 1.24,
+  traitSwiftAutoMult: 0.9,
+  traitLuckyClickMult: 0.85,
+  traitLuckyAutoMult: 1.1,
+  traitLuckySelfServe: 0.1,
+  miniSpecUnlockOwned: 10,
+  miniCrewAutoMult: 1.22,
+  miniHandAutoMult: 0.85,
+  miniHandFeedSec: 0.1,
 } as const;
 
 export const STATIONS: StationDef[] = [
@@ -334,11 +357,113 @@ export const DILEMMA_BY_ID: Record<string, DilemmaDef> = Object.fromEntries(
   DILEMMAS.map((d) => [d.id, d]),
 );
 
-/** Active dilemma modifiers, or neutral 1s once expired / never picked. */
+// ---------- build choices: cat trait + 10-unit mini-specialization ----------
+// Permanent-per-run decisions delivered through the dilemma channel (pill,
+// first auto-pop, colored gain line) ahead of regular timed dilemmas.
+// durationSec 0 + costCoinFraction 0: the card shows route multipliers and
+// the desc carries the mechanism + "this run only" scope. Picks land in
+// state.catTrait / state.miniSpecs instead of timed dilemmaMods.
+export type CatTraitId = 'traitSwift' | 'traitLucky';
+export type MiniSpecId = 'miniHand' | 'miniCrew';
+
+const buildOption = (
+  id: string, route: DilemmaOptionDef['route'], name: string,
+  clickMult: number, autoMult: number,
+): DilemmaOptionDef => ({
+  id, route, name, nameKey: `dilemma.${id}.name`, descKey: `dilemma.${id}.desc`,
+  clickMult, autoMult, eventMult: 1, costCoinFraction: 0, durationSec: 0,
+});
+
+export const TRAIT_DILEMMA: DilemmaDef = {
+  id: 'catTrait', name: "Pick your cat's personality",
+  nameKey: 'dilemma.catTrait.name', descKey: 'dilemma.catTrait.desc',
+  options: [
+    buildOption('traitSwift', 'click', 'Swift Paws',
+      BALANCE.traitSwiftClickMult, BALANCE.traitSwiftAutoMult),
+    buildOption('traitLucky', 'auto', 'Lucky Charm',
+      BALANCE.traitLuckyClickMult, BALANCE.traitLuckyAutoMult),
+  ],
+};
+
+export function miniSpecDilemma(stationId: StationId): DilemmaDef {
+  const def = STATION_BY_ID[stationId];
+  return {
+    id: `miniSpec-${stationId}`, name: `${def.name} mini-specialization`,
+    nameKey: `dilemma.miniSpec.${stationId}.name`,
+    descKey: 'dilemma.miniSpec.desc',
+    options: [
+      buildOption('miniHand', 'click', 'Handmade Line', 1, BALANCE.miniHandAutoMult),
+      buildOption('miniCrew', 'auto', 'Dedicated Crew', 1, BALANCE.miniCrewAutoMult),
+    ],
+  };
+}
+
+/** Resolve any pending-dilemma id, including dynamic build choices. */
+export function dilemmaDefById(id: string): DilemmaDef | undefined {
+  if (id === TRAIT_DILEMMA.id) return TRAIT_DILEMMA;
+  if (id.startsWith('miniSpec-')) {
+    const stationId = id.slice('miniSpec-'.length) as StationId;
+    if (STATION_BY_ID[stationId]) return miniSpecDilemma(stationId);
+    return undefined;
+  }
+  return DILEMMA_BY_ID[id];
+}
+
+export function isBuildChoiceId(id: string): boolean {
+  return id === TRAIT_DILEMMA.id || id.startsWith('miniSpec-');
+}
+
+export function catTraitOf(state: GameState): CatTraitId | null {
+  return state.catTrait === 'traitSwift' || state.catTrait === 'traitLucky'
+    ? state.catTrait : null;
+}
+
+export function miniSpecOf(state: GameState, id: StationId): MiniSpecId | null {
+  const v = state.miniSpecs?.[id];
+  return v === 'miniHand' || v === 'miniCrew' ? v : null;
+}
+
+/** Next build decision waiting to be offered: trait first (needs a manager
+ *  on staff), then the earliest station at 10+ units without a mini pick.
+ *  Null when both layers are settled for now. */
+export function pendingBuildChoice(state: GameState): DilemmaDef | null {
+  if (!catTraitOf(state)) {
+    return STATIONS.some((s) => state.stations[s.id].manager) ? TRAIT_DILEMMA : null;
+  }
+  // First three stations only: mini-specs are an early-game decision layer;
+  // offering one per station per run floods the pill queue and stacks auto
+  // multipliers on the big late stations (balance bot: spread 1.99).
+  const station = STATIONS.slice(0, 3).find((s) => state.stations[s.id].owned >= BALANCE.miniSpecUnlockOwned
+    && !miniSpecOf(state, s.id));
+  return station ? miniSpecDilemma(station.id) : null;
+}
+
+/** Permanent trait multipliers (neutral until picked). */
+export function traitMods(state: GameState): { clickMult: number; autoMult: number } {
+  switch (catTraitOf(state)) {
+    case 'traitSwift':
+      return { clickMult: BALANCE.traitSwiftClickMult, autoMult: BALANCE.traitSwiftAutoMult };
+    case 'traitLucky':
+      return { clickMult: BALANCE.traitLuckyClickMult, autoMult: BALANCE.traitLuckyAutoMult };
+    default:
+      return { clickMult: 1, autoMult: 1 };
+  }
+}
+
+/** Active route modifiers: timed dilemma mods folded with the permanent
+ *  cat trait, so every existing click/auto/event site sees both. */
 export function dilemmaMods(state: GameState): DilemmaMods {
   const m = state.dilemmaMods;
-  if (m && state.timeSec < m.untilSec) return m;
-  return { clickMult: 1, autoMult: 1, eventMult: 1, untilSec: 0, sourceId: '' };
+  const timed = m && state.timeSec < m.untilSec
+    ? m : { clickMult: 1, autoMult: 1, eventMult: 1, untilSec: 0, sourceId: '' };
+  const trait = traitMods(state);
+  if (trait.clickMult === 1 && trait.autoMult === 1) return timed;
+  return {
+    clickMult: timed.clickMult * trait.clickMult,
+    autoMult: timed.autoMult * trait.autoMult,
+    eventMult: timed.eventMult,
+    untilSec: timed.untilSec, sourceId: timed.sourceId,
+  };
 }
 
 /** The dilemma on the table with frozen per-option costs, for the UI. */
@@ -347,7 +472,7 @@ export function getPendingDilemma(state: GameState):
     options: (DilemmaOptionDef & { costCoins: number })[] }) | null {
   const pending = state.pendingDilemma;
   if (!pending) return null;
-  const def = DILEMMA_BY_ID[pending.id];
+  const def = dilemmaDefById(pending.id);
   if (!def) return null;
   return {
     ...def,
@@ -361,24 +486,34 @@ export function getPendingDilemma(state: GameState):
 }
 
 /** Settle a dilemma pick: pay the frozen cost, apply timed route modifiers,
- *  arm the next offer one interval out. Insufficient coins keeps the offer
- *  on the table until it expires. */
+ *  arm the next offer. Build choices (trait / mini-spec) instead land as
+ *  permanent-per-run picks and re-arm quickly while another build decision
+ *  is already eligible, so early decisions arrive minutes apart, not one
+ *  per dilemma interval. Insufficient coins keeps the offer on the table. */
 export function chooseDilemma(state: GameState, optionId: string): BuyResult {
   const pending = state.pendingDilemma;
   if (!pending) return { ok: false, cost: 0, reason: 'locked' };
-  const def = DILEMMA_BY_ID[pending.id];
+  const def = dilemmaDefById(pending.id);
   const option = def?.options.find((o) => o.id === optionId);
   if (!def || !option) return { ok: false, cost: 0, reason: 'unknown' };
   const cost = Math.max(0, pending.optionCosts[option.id] ?? 0);
   if (state.coins < cost) return { ok: false, cost, reason: 'insufficient' };
   state.coins -= cost;
-  state.dilemmaMods = {
-    clickMult: option.clickMult, autoMult: option.autoMult,
-    eventMult: option.eventMult,
-    untilSec: state.timeSec + option.durationSec, sourceId: option.id,
-  };
+  if (def.id === TRAIT_DILEMMA.id) {
+    state.catTrait = option.id;
+  } else if (def.id.startsWith('miniSpec-')) {
+    const stationId = def.id.slice('miniSpec-'.length) as StationId;
+    state.miniSpecs = { ...(state.miniSpecs ?? {}), [stationId]: option.id };
+  } else {
+    state.dilemmaMods = {
+      clickMult: option.clickMult, autoMult: option.autoMult,
+      eventMult: option.eventMult,
+      untilSec: state.timeSec + option.durationSec, sourceId: option.id,
+    };
+  }
   state.pendingDilemma = null;
-  state.nextDilemmaAtSec = state.timeSec + BALANCE.dilemmaIntervalSec;
+  state.nextDilemmaAtSec = state.timeSec + (pendingBuildChoice(state)
+    ? BALANCE.buildChoiceDelaySec : BALANCE.dilemmaIntervalSec);
   state.dilemmasResolved = (state.dilemmasResolved ?? 0) + 1;
   const picks = { ...(state.dilemmaPicks ?? {}) };
   picks[option.route] = (picks[option.route] ?? 0) + 1;
@@ -386,17 +521,21 @@ export function chooseDilemma(state: GameState, optionId: string): BuyResult {
   return { ok: true, cost };
 }
 
-/** Skip the dilemma on the table: no cost, next offer one interval out. */
+/** Skip the dilemma on the table: no cost. Build choices return sooner —
+ *  deferring a build decision must not bury it for a whole interval. */
 export function declineDilemma(state: GameState): BuyResult {
   if (!state.pendingDilemma) return { ok: false, cost: 0, reason: 'locked' };
+  const build = isBuildChoiceId(state.pendingDilemma.id);
   state.pendingDilemma = null;
-  state.nextDilemmaAtSec = state.timeSec + BALANCE.dilemmaIntervalSec;
+  state.nextDilemmaAtSec = state.timeSec + (build
+    ? BALANCE.buildChoiceReofferSec : BALANCE.dilemmaIntervalSec);
   return { ok: true, cost: 0 };
 }
 
 function offerDilemma(state: GameState): void {
+  // Build decisions queue ahead of regular timed dilemmas.
   const seq = state.dilemmasResolved ?? 0;
-  const def = DILEMMAS[seq % DILEMMAS.length]!;
+  const def = pendingBuildChoice(state) ?? DILEMMAS[seq % DILEMMAS.length]!;
   const optionCosts: Record<string, number> = {};
   for (const o of def.options) {
     optionCosts[o.id] = Math.floor(state.coins * o.costCoinFraction);
@@ -715,6 +854,8 @@ export function createState(nowEpochMs: number = Date.now()): GameState {
     dilemmaMods: null,
     dilemmasResolved: 0,
     dilemmaPicks: {},
+    catTrait: null,
+    miniSpecs: {},
     visitStreakDays: 0,
     lastVisitDay: -1,
   };
@@ -802,16 +943,28 @@ export function migrateSave(raw: unknown, nowEpochMs: number = Date.now()): Game
       // saves get defaults, unknown ids dropped, numbers clamped.
       merged.runStartedAtSec = Math.min(merged.timeSec, cleanNum(data.runStartedAtSec));
       const rawPending = data.pendingDilemma;
-      merged.pendingDilemma = rawPending && typeof rawPending === 'object'
-        && DILEMMA_BY_ID[rawPending.id]
-        ? { id: rawPending.id,
-            offeredAtSec: cleanNum(rawPending.offeredAtSec),
-            expiresAtSec: cleanNum(rawPending.expiresAtSec),
+      const pendingDef = rawPending && typeof rawPending === 'object'
+        ? dilemmaDefById(rawPending.id) : undefined;
+      merged.pendingDilemma = pendingDef
+        ? { id: rawPending!.id,
+            offeredAtSec: cleanNum(rawPending!.offeredAtSec),
+            expiresAtSec: cleanNum(rawPending!.expiresAtSec),
             optionCosts: Object.fromEntries(
-              DILEMMA_BY_ID[rawPending.id]!.options.map((o) => [
-                o.id, cleanNum(rawPending.optionCosts?.[o.id]),
+              pendingDef.options.map((o) => [
+                o.id, cleanNum(rawPending!.optionCosts?.[o.id]),
               ])) }
         : null;
+      // Build choices (trait / mini-specs): unknown ids dropped, old saves
+      // simply get offered the trait next time a manager is on staff.
+      merged.catTrait = data.catTrait === 'traitSwift' || data.catTrait === 'traitLucky'
+        ? data.catTrait : null;
+      merged.miniSpecs = {};
+      if (data.miniSpecs && typeof data.miniSpecs === 'object') {
+        for (const s of STATIONS) {
+          const pick = data.miniSpecs[s.id];
+          if (pick === 'miniHand' || pick === 'miniCrew') merged.miniSpecs[s.id] = pick;
+        }
+      }
       merged.nextDilemmaAtSec = typeof data.nextDilemmaAtSec === 'number'
         && Number.isFinite(data.nextDilemmaAtSec) && data.nextDilemmaAtSec >= 0
         ? data.nextDilemmaAtSec : null;
@@ -1019,11 +1172,23 @@ export function potentialCps(state: GameState): number {
 }
 
 /** Fraction of an unmanaged station that earns on its own: Self-Service
- *  talent stacks, or the Quick Paws early path, whichever is larger. */
+ *  talent stacks, Quick Paws early path, or Lucky trait, whichever larger. */
 export function unmanagedFraction(state: GameState): number {
   const selfService = Math.min(0.65, 0.17 * effectiveTalentCount(state, 'selfService'));
   const quick = earlyPath(state) === 'quickPaws' ? BALANCE.earlyQuickSelfServe : 0;
-  return Math.max(selfService, quick);
+  const lucky = catTraitOf(state) === 'traitLucky' ? BALANCE.traitLuckySelfServe : 0;
+  return Math.max(selfService, quick, lucky);
+}
+
+/** Mini-spec auto factor for one station: Crew surges its auto output,
+ *  Hand taxes it (the tap feed is the payoff). Raw/manual/potential are
+ *  untouched, so the trade-off is exactly auto vs tapping. */
+export function miniAutoFactor(state: GameState, id: StationId): number {
+  switch (miniSpecOf(state, id)) {
+    case 'miniCrew': return BALANCE.miniCrewAutoMult;
+    case 'miniHand': return BALANCE.miniHandAutoMult;
+    default: return 1;
+  }
 }
 
 /** Raw automated output: managed stations in full, plus the unmanaged
@@ -1031,7 +1196,7 @@ export function unmanagedFraction(state: GameState): number {
 function autoRawOutput(state: GameState, offline = false): number {
   const unmanaged = unmanagedFraction(state);
   return STATIONS.reduce((sum, s) => {
-    const raw = stationRawOutput(state, s.id)
+    const raw = stationRawOutput(state, s.id) * miniAutoFactor(state, s.id)
       * (offline && hasSpecKind(state, s.id, 'offlineCalm')
         ? BALANCE.specOfflineExtraMultiplier : 1);
     return sum + raw * (state.stations[s.id].manager ? 1 : unmanaged);
@@ -1083,6 +1248,10 @@ export function guestServiceCps(state: GameState, includeAd = true): number {
   return managedRaw * share
     * prestigeMultiplier(state) * globalMultiplier(state)
     * (includeAd ? adMultiplier(state) : 1)
+    // Trait auto multiplier covers guest service too (timed dilemma auto
+    // does not): early auto income is mostly guest service, so the trait
+    // card's auto number must be true from the first hire.
+    * traitMods(state).autoMult
     * (earlyPath(state) === 'quickPaws' ? BALANCE.earlyQuickGuestMultiplier : 1);
 }
 
@@ -1115,7 +1284,8 @@ export function stationAutoCps(state: GameState, id: StationId): number {
   const mult = prestigeMultiplier(state) * globalMultiplier(state)
     * adMultiplier(state) * frenzyMultiplier(state) * rushMultiplier(state);
   const st = state.stations[id];
-  const own = stationRawOutput(state, id) * (st.manager ? 1 : unmanagedFraction(state))
+  const own = stationRawOutput(state, id) * miniAutoFactor(state, id)
+    * (st.manager ? 1 : unmanagedFraction(state))
     * mult * dilemmaMods(state).autoMult;
   if (!st.manager) return own;
   const managedRaw = STATIONS.reduce((sum, s) => sum
@@ -1175,10 +1345,12 @@ export function buyManager(state: GameState, id: StationId): BuyResult {
   state.coins -= cost;
   state.stations[id].manager = true;
   state.stations[id].manualCooldownSec = 0;
-  // First manager of the run arms the dilemma clock (~3 min to first pick).
+  // First manager of the run arms the cat-trait build choice: offered as a
+  // non-blocking pill shortly after the hire celebration (first-minute
+  // zero-popup rule intact), auto-popped once by the UI when free.
   if (managerCount(state) === 1 && state.nextDilemmaAtSec == null
       && !state.pendingDilemma) {
-    state.nextDilemmaAtSec = state.timeSec + BALANCE.dilemmaIntervalSec;
+    state.nextDilemmaAtSec = state.timeSec + BALANCE.traitOfferDelaySec;
   }
   return { ok: true, cost };
 }
@@ -1263,7 +1435,9 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
     // knocks 2 off. Pays +0.8%/chain capped +32%; crossing 25 fires an 8s
     // mini Rush so the first minutes have a climax before the first manager.
     const prevChain = state.tapCombo;
-    state.tapCombo = state.tapCombo + 1;
+    // Swift trait: combo chain builds 1.5x as fast (cap + mini-Rush
+    // crossings arrive at half the taps) — tapping rhythm is the build.
+    state.tapCombo = state.tapCombo + (catTraitOf(state) === 'traitSwift' ? 1.5 : 1);
     const crossed = Math.floor(prevChain / TAP_RULES.comboRushAt)
       < Math.floor(state.tapCombo / TAP_RULES.comboRushAt);
     let combo = crossed || golden;
@@ -1293,8 +1467,13 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
         + potentialCps(state) * 0.55 * comboStacks
           * baseMultiplier(state) * rushMultiplier(state);
     }
+    // Mini-spec Hand line: taps feed off that station (its auto is taxed).
     // Specialization links: Warm Refill pays per tap, Golden Crust per crit.
     for (const s of STATIONS) {
+      if (miniSpecOf(state, s.id) === 'miniHand') {
+        amount += stationRawOutput(state, s.id) * BALANCE.miniHandFeedSec
+          * baseMultiplier(state) * rushMultiplier(state);
+      }
       const kind = specOf(state, s.id)?.kind;
       if (kind === 'clickFeed') {
         amount += stationRawOutput(state, s.id) * BALANCE.specClickFeedSec
@@ -1488,16 +1667,27 @@ export function tick(
       publishBoard(state, 'bigOrderFailed');
     }
   }
-  // Dilemma clock: offer ~every 3 min once a manager is on staff; an
-  // unpicked offer expires without penalty and re-arms one interval out.
+  // Dilemma clock: build choices (trait / mini-spec) queue ahead of the
+  // ~3-min timed dilemmas once a manager is on staff. An unpicked offer
+  // expires without penalty; build choices re-arm sooner so an ignored
+  // pill never buries a build decision for a whole interval.
   if (state.pendingDilemma && state.timeSec >= state.pendingDilemma.expiresAtSec) {
+    const build = isBuildChoiceId(state.pendingDilemma.id);
     state.pendingDilemma = null;
-    state.nextDilemmaAtSec = state.timeSec + BALANCE.dilemmaIntervalSec;
+    state.nextDilemmaAtSec = state.timeSec + (build
+      ? BALANCE.buildChoiceReofferSec : BALANCE.dilemmaIntervalSec);
   }
   if (!state.pendingDilemma && managerCount(state) >= 1) {
+    const buildWaiting = pendingBuildChoice(state) !== null;
     if (state.nextDilemmaAtSec == null) {
-      // Pre-dilemma save with a manager already hired: arm from now.
-      state.nextDilemmaAtSec = state.timeSec + BALANCE.dilemmaIntervalSec;
+      // Pre-build-choice save with a manager already hired: trait soon.
+      state.nextDilemmaAtSec = state.timeSec + (buildWaiting
+        ? BALANCE.traitOfferDelaySec : BALANCE.dilemmaIntervalSec);
+    } else if (buildWaiting
+      && state.nextDilemmaAtSec > state.timeSec + BALANCE.buildChoiceDelaySec) {
+      // A station just hit 10 units: pull the mini-spec offer in instead
+      // of waiting out the regular dilemma interval.
+      state.nextDilemmaAtSec = state.timeSec + BALANCE.buildChoiceDelaySec;
     } else if (state.timeSec >= state.nextDilemmaAtSec) {
       offerDilemma(state);
     }
@@ -1574,6 +1764,8 @@ export function prestige(state: GameState, rng: () => number = Math.random): Pre
   state.upgrades = [];
   state.specializations = {};
   setEarlyPath(state, null); // re-pick the early path free each run
+  state.catTrait = null; // trait + mini-specs re-picked each run too
+  state.miniSpecs = {};
   state.tapCombo = 0;
   state.tapFrenzy = 0;
   state.rushUntilSec = 0;
@@ -1625,8 +1817,10 @@ export function offlineQuote(
     ? BALANCE.luckyNapOfflineRate
     : BALANCE.offlineRate;
   const rate = Math.min(1.5, baseRate + 0.25 * nightShift);
-  // Offline raw includes Calm Shift x5 and Self-Service, excludes ad/frenzy/rush.
+  // Offline raw includes Calm Shift x5, Self-Service, mini-spec factor and
+  // the trait auto multiplier; excludes ad/frenzy/rush/timed dilemma mods.
   const coins = (autoRawOutput(state, true) * prestigeMultiplier(state) * globalMultiplier(state)
+    * traitMods(state).autoMult
     + guestServiceCps(state, false)) * rate * creditedSec;
   return { coins, creditedSec, rate };
 }

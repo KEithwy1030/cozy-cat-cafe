@@ -29,6 +29,11 @@ def seed(page, js):
     page.add_init_script(f"""try {{ const k='cozy-cat-cafe-save-v1'; const raw=localStorage.getItem(k);
         if (raw && !sessionStorage.getItem('{key}')) {{ sessionStorage.setItem('{key}','1');
         const s=JSON.parse(raw); const st=JSON.parse(s.state);
+        // 构筑前置轮隔离: 富存档默认已选特质/小专精且看过抉择首弹, 否则特质卡
+        // 18s 自动弹出打断本脚本测的其它流程(特质/小专精本身由盲测+balance验)。
+        st.catTrait=st.catTrait||'traitSwift';
+        st.miniSpecs=Object.assign({{milkSaucer:'miniCrew',espresso:'miniCrew',croissantOven:'miniCrew'}}, st.miniSpecs||{{}});
+        s.meta.dilemmaAutoShown=true;
         {js}
         s.state=JSON.stringify(st); if (!s.__keepSavedAt) s.savedAt=Date.now();
         localStorage.setItem(k, JSON.stringify(s)); }} }} catch(e) {{}}""")
@@ -37,7 +42,7 @@ def fresh_page(browser, viewport=None, lang='en'):
     ctx = browser.new_context(viewport=viewport or {'width': 1280, 'height': 800})
     page = ctx.new_page(); page.set_default_timeout(30000)
     page.on('console', lambda m: (net_errors if 'Failed to load resource' in m.text else errors).append(m.text) if m.type == 'error' else None)
-    page.on('pageerror', lambda e: errors.append(str(e)))
+    page.on('pageerror', lambda e: errors.append(str(e)+' | '+(getattr(e,'stack',None) or '')[:400]))
     def route(r):
         if 'supabase.co' in r.request.url:
             telemetry_reqs[0] += 1

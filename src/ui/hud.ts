@@ -1584,7 +1584,13 @@ export class Hud {
       this.storyChain = run.catch(() => undefined);
       return run;
     }
-    return this.openModal(opts, false);
+    // 互斥排队：选择卡/每日面板开着时不叠弹窗（400ms 穿透保护期间点进来的
+    // 按钮也会走到这里），等对方关掉再开，玩家先处理眼前那张卡。
+    return (async () => {
+      while (document.querySelector('#choice-overlay.on, #daily-overlay.on'))
+        await new Promise((r) => setTimeout(r, 300));
+      return this.openModal(opts, false);
+    })();
   }
   private async openStoryModal(
     opts: { icon: string; title: string; body: string; primary: string; secondary?: string },
@@ -1664,12 +1670,16 @@ export class Hud {
     const celebDeadline = Date.now() + 4000;
     while (document.getElementById('hire-celebrate') && Date.now() < celebDeadline)
       await new Promise((r) => setTimeout(r, 300));
-    while (document.querySelector('#modal-overlay.on'))
-      await new Promise((r) => setTimeout(r, 400));
-    // 玩家连点中不硬弹选择卡抢点击：等 600ms 停手再开（上限 2.5s 防饿死）
-    const idleDeadline = Date.now() + 2500;
-    while (performance.now() - this.lastInputAt < 600 && Date.now() < idleDeadline)
-      await new Promise((r) => setTimeout(r, 120));
+    // 等弹窗/每日面板关掉 + 玩家停手再开；停手等待期间新弹窗可能进来，
+    // 开卡前复查互斥，循环到两者同时满足，绝不叠在弹窗上。
+    for (;;) {
+      while (document.querySelector('#modal-overlay.on, #daily-overlay.on'))
+        await new Promise((r) => setTimeout(r, 400));
+      const idleDeadline = Date.now() + 2500;
+      while (performance.now() - this.lastInputAt < 600 && Date.now() < idleDeadline)
+        await new Promise((r) => setTimeout(r, 120));
+      if (!document.querySelector('#modal-overlay.on, #daily-overlay.on')) break;
+    }
     $('choice-ico').textContent = opts.icon;
     $('choice-title').textContent = opts.title;
     $('choice-body').textContent = opts.body;
@@ -1699,8 +1709,16 @@ export class Hud {
         card.type = 'button';
         card.className = 'choice-card';
         card.dataset.choiceId = o.id;
+        // 构筑决策卡（猫特质/10级小专精）带本局标签，与限时抉择区分：
+        // 玩家一眼知道这是本局打法选择，不是几分钟的临时倍率。
+        const buildTagKey = o.id === 'traitSwift' || o.id === 'traitLucky'
+          ? 'build.tag.trait'
+          : o.id === 'miniHand' || o.id === 'miniCrew' ? 'build.tag.mini' : '';
+        const buildTag = buildTagKey && this.t(buildTagKey) !== buildTagKey
+          ? this.t(buildTagKey) : '';
+        const tag = o.tag ?? buildTag;
         card.innerHTML = `<div class="c-ico">${o.icon}</div>`
-          + (o.tag ? `<div class="c-tag">${o.tag}</div>` : '')
+          + (tag ? `<div class="c-tag">${tag}</div>` : '')
           + `<h3></h3><p></p>`
           + (o.cost ? `<div class="c-cost"></div>` : '')
           + (o.gain ? `<div class="c-gain"></div>` : '')
@@ -1712,7 +1730,13 @@ export class Hud {
             // 收益行里混着负项倍率（×0.6）：逐段上色，<1 红色↓、>1 绿色↑，
             // 陌生人一眼分清哪项涨哪项跌，不把代价误读成收益。
             gainEl.textContent = '';
-            o.gain.split(' · ').forEach((seg, i) => {
+            // 手作线收益是点顾客加成（非倍率），补一段绿色说明，
+            // 否则收益行只剩红色自动↓，会被误读成纯负选项。
+            const segs = o.id === 'miniHand'
+              && this.t('build.miniHand.gain') !== 'build.miniHand.gain'
+              ? [this.t('build.miniHand.gain'), ...o.gain.split(' · ')]
+              : o.gain.split(' · ');
+            segs.forEach((seg, i) => {
               if (i) gainEl.append(' · ');
               const m = seg.match(/×([\d.]+)/);
               const span = document.createElement('span');

@@ -17,7 +17,7 @@ def check(name, ok, detail=''):
     print(('PASS' if ok else 'FAIL'), name, str(detail)[:220], flush=True)
 
 def step(name, **kw):
-    print('STEP', name, json.dumps(kw, ensure_ascii=False), flush=True)
+    print('STEP', time.strftime('%H:%M:%S'), name, json.dumps(kw, ensure_ascii=False), flush=True)
 
 def num(txt):
     m = re.search(r'([\d.]+)\s*([KMBTQa]*)', (txt or '').replace(',', ''))
@@ -36,6 +36,11 @@ def seed(page, js):
     page.add_init_script(f"""try {{ const k='cozy-cat-cafe-save-v1'; const raw=localStorage.getItem(k);
         if (raw && !sessionStorage.getItem('{key}')) {{ sessionStorage.setItem('{key}','1');
         const s=JSON.parse(raw); const st=JSON.parse(s.state);
+        // 构筑前置轮隔离: 富存档默认已选特质/小专精且看过抉择首弹, 否则特质卡
+        // 18s 自动弹出打断本脚本测的其它流程(特质/小专精本身由盲测+balance验)。
+        st.catTrait=st.catTrait||'traitSwift';
+        st.miniSpecs=Object.assign({{milkSaucer:'miniCrew',espresso:'miniCrew',croissantOven:'miniCrew'}}, st.miniSpecs||{{}});
+        s.meta.dilemmaAutoShown=true;
         {js}
         s.state=JSON.stringify(st); if (!s.__keepSavedAt) s.savedAt=Date.now();
         localStorage.setItem(k, JSON.stringify(s)); }} }} catch(e) {{}}""")
@@ -46,7 +51,7 @@ def fresh(browser, lang='zh'):
     ctx = browser.new_context(viewport={'width': 1280, 'height': 900})
     page = ctx.new_page(); page.set_default_timeout(30000)
     page.on('console', lambda m: errors.append(m.text) if m.type == 'error' and 'Failed to load resource' not in m.text else None)
-    page.on('pageerror', lambda e: errors.append(str(e)))
+    page.on('pageerror', lambda e: (errors.append(str(e)), print('PAGEERROR_AT', time.strftime('%H:%M:%S'), str(e), flush=True)))
     page.route('**/*', lambda r: r.abort() if 'supabase.co' in r.request.url else r.continue_())
     page.add_init_script("try { Object.defineProperty(navigator, 'share', {value: async () => {}, configurable: true}); } catch(e) {}")
     page.goto(URL + f'?lang={lang}')

@@ -94,6 +94,7 @@ export class CafeScene extends Phaser.Scene {
   private partyOn = false;
   private confettiEmitter!: Phaser.GameObjects.Particles.ParticleEmitter;
   private coinRainEmitter!: Phaser.GameObjects.Particles.ParticleEmitter;
+  private starRainEmitter!: Phaser.GameObjects.Particles.ParticleEmitter;
   private danceTweens: Phaser.Tweens.Tween[] = [];
   private partyDecor: Phaser.GameObjects.Container | null = null; // 派对彩旗+边框光(替代全屏罩)
   private floaterObserver: MutationObserver | null = null;
@@ -217,6 +218,15 @@ export class CafeScene extends Phaser.Scene {
       rotate: { min: 0, max: 360 }, scale: { start: 0.26, end: 0.19 },
       frequency: 115, quantity: 1, emitting: false,
     }).setDepth(57);
+    // 声望星星雨常驻复用（同金币雨）：每次 prestige 新建+销毁发射器会在
+    // 销毁帧抛 null drawImage（longrun 两次 prestige 各一条实测），不销毁。
+    const starKey = this.textures.exists('icon-star') && this.textures.get('icon-star').key !== '__MISSING'
+      ? 'icon-star' : 'star-fallback';
+    this.starRainEmitter = this.add.particles(0, 0, starKey, {
+      x: { min: 0, max: W }, y: -20, lifespan: 3000, speedY: { min: 140, max: 320 },
+      speedX: { min: -50, max: 50 }, rotate: { min: 0, max: 360 },
+      scale: { start: 1.05, end: 0.45 }, quantity: 5, frequency: 50, emitting: false,
+    }).setDepth(60);
     this.time.addEvent({ delay: 120, loop: true, callback: () => this.pollTension() });
     this.pollTension();
 
@@ -713,7 +723,7 @@ export class CafeScene extends Phaser.Scene {
     this.lastCelebrateAt = Date.now();
     const flash = this.add.rectangle(W / 2, H / 2, W, H, 0xffe2a0, 0.13).setDepth(68);
     this.tweens.add({ targets: flash, alpha: 0, duration: 500, onComplete: () => flash.destroy() });
-    this.celebrateBox?.destroy();
+    if (this.celebrateBox) { this.tweens.killTweensOf(this.celebrateBox); this.celebrateBox.destroy(); this.celebrateBox = null; }
     const g = this.add.graphics();
     g.fillStyle(0xfff8ee, 0.97); g.fillRoundedRect(-320, -78, 640, 156, 30);
     g.lineStyle(6, 0xf5c542, 1); g.strokeRoundedRect(-320, -78, 640, 156, 30);
@@ -810,7 +820,7 @@ export class CafeScene extends Phaser.Scene {
     big?: { from: number; to: number; prefix?: string; suffix?: string }): void {
     this.lastCelebrateAt = Date.now();
     this.lastGrandAt = Date.now();
-    this.celebrateBox?.destroy(); this.celebrateBox = null;
+    if (this.celebrateBox) { this.tweens.killTweensOf(this.celebrateBox); this.celebrateBox.destroy(); this.celebrateBox = null; }
     this.dismissGrand();
     this.grandBurst(tier);
     const bh = big ? 252 : 196;
@@ -831,6 +841,7 @@ export class CafeScene extends Phaser.Scene {
       parts.push(bigTxt);
       const counter = { v: big.from };
       const renderBig = () => {
+        if (!bigTxt.active) return; // 横幅已被跳过/顶掉：别对已销毁 Text setText（Canvas 渲染 null drawImage）
         const n = counter.v;
         bigTxt.setText(`${big.prefix ?? ''}${n >= 1000 ? this.fmtCoins(n) : Math.round(n)}${big.suffix ?? ''}`);
       };
@@ -839,6 +850,7 @@ export class CafeScene extends Phaser.Scene {
         targets: counter, v: big.to, duration: tier === 3 ? 1400 : 900,
         ease: 'Cubic.easeOut', onUpdate: renderBig,
         onComplete: () => {
+          if (!bigTxt.active) return;
           renderBig();
           this.tweens.add({ targets: bigTxt, scale: 1.14, duration: 150, yoyo: true, ease: 'Back.easeOut' });
           this.sparkEmitter.explode(22, W / 2, H * 0.36);
@@ -1713,12 +1725,10 @@ export class CafeScene extends Phaser.Scene {
         }
         break;
       case 'prestige': {
-        const key = this.textures.exists('icon-star') && this.textures.get('icon-star').key !== '__MISSING' ? 'icon-star' : 'star-fallback';
-        this.add.particles(0, 0, key, {
-          x: { min: 0, max: W }, y: -20, lifespan: 3000, speedY: { min: 140, max: 320 },
-          speedX: { min: -50, max: 50 }, rotate: { min: 0, max: 360 },
-          scale: { start: 1.05, end: 0.45 }, quantity: 5, frequency: 50, stopAfter: 170,
-        }).setDepth(60);
+        // 常驻发射器开 1.7 秒（≈170 粒，同旧 stopAfter 量级）后停发，
+        // 已发粒子自然落完；不新建不销毁（销毁帧 null drawImage 实测）。
+        this.starRainEmitter.start();
+        this.time.delayedCall(1700, () => this.starRainEmitter.stop());
         // 大横幅+星星大数字由 HUD 在 render 拿到确切增量后发 grand 事件；
         // 900ms 没等到（渲染暂停等）就兜底出通用横幅，不许大时刻静默。
         const at = Date.now();

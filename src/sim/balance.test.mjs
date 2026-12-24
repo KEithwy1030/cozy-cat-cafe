@@ -17,7 +17,8 @@ import {
   pendingSpecializations, chooseSpecialization, chooseTalent, talentCount,
   manualPayout, hasSpecKind, prestigePreview, getPendingDilemma,
   chooseDilemma, declineDilemma, DILEMMAS, dilemmaMods, welcomeBack,
-  calmIncomeRate, effectiveTalentCount,
+  calmIncomeRate, effectiveTalentCount, catTraitOf, miniSpecOf,
+  pendingBuildChoice, traitMods, stationAutoCps,
 } from './economy.ts';
 
 const CLICK_RATE = 1.5; // sustained clicks/sec, casual-player model
@@ -187,6 +188,8 @@ function simulate(strategy, seed, route = null) {
   const state = createState(startEpoch);
   const unlockAt = {};
   let firstManagerAt = null;
+  let firstTraitAt = null;
+  let firstMiniAt = null;
   let firstStarAt = null;
   let firstPrestigeAt = null;
   const curve = {};
@@ -210,6 +213,8 @@ function simulate(strategy, seed, route = null) {
         option = pendingDilemma.options.find((o) => o.route === 'auto')
           ?? pendingDilemma.options[0];
       }
+      if (pendingDilemma.id === 'catTrait' && firstTraitAt === null) firstTraitAt = t;
+      if (pendingDilemma.id.startsWith('miniSpec-') && firstMiniAt === null) firstMiniAt = t;
       chooseDilemma(state, option.id);
     }
     for (const entry of prestigeLog) {
@@ -275,7 +280,7 @@ function simulate(strategy, seed, route = null) {
 
   const cheapest = cheapestNextPurchase(state);
   const secsToNext = Math.max(0, cheapest - state.coins) / Math.max(incomeRate(state, clickRate), 1e-9);
-  return { state, unlockAt, firstManagerAt, firstStarAt, firstPrestigeAt, curve, cheapest, secsToNext, prestigeLog };
+  return { state, unlockAt, firstManagerAt, firstTraitAt, firstMiniAt, firstStarAt, firstPrestigeAt, curve, cheapest, secsToNext, prestigeLog };
 }
 
 // ------------------------------------------------------------- sanity ---
@@ -398,19 +403,48 @@ const check = (label, cond) => {
     && talentCount(cap, 'heavyPaws') === 99);
   check('offline credited hard-capped 24h', offlineEarnings(cap, 100 * 3600, 1000).creditedSec === 24 * 3600);
 }
-{ // dilemmas: timing, settlement, expiry, decline, insufficient, old save
+{ // build choices + dilemmas: trait after first hire, mini-spec at 10
+  // units, then regular timed dilemmas; expiry/decline/insufficient/old save
   const noMgr = createState(0);
   tick(noMgr, 400, () => 0.99, 400000);
-  check('no dilemma before first manager', getPendingDilemma(noMgr) === null);
+  check('no choice before first manager', getPendingDilemma(noMgr) === null);
   const s = createState(0);
   s.coins = 100000;
   buyStation(s, 'milkSaucer');
   buyManager(s, 'milkSaucer');
-  tick(s, 179, () => 0.99, 179000);
-  check('dilemma not yet at +179s', getPendingDilemma(s) === null);
-  tick(s, 2, () => 0.99, 181000);
+  tick(s, BALANCE.traitOfferDelaySec - 1, () => 0.99, 17000);
+  check('trait not yet before hire+delay', getPendingDilemma(s) === null);
+  tick(s, 2, () => 0.99, 19000);
+  const traitOffer = getPendingDilemma(s);
+  check('cat trait offered right after first hire, free, 2 routes',
+    traitOffer?.id === 'catTrait' && traitOffer.options.length === 2
+    && traitOffer.options.every((o) => o.costCoins === 0)
+    && traitOffer.options[0].route !== traitOffer.options[1].route);
+  const cpsBeforeTrait = autoCps(s);
+  const clickBeforeTrait = clickValue(s);
+  check('pick Lucky trait: auto up, tap taxed, permanent',
+    chooseDilemma(s, 'traitLucky').ok && catTraitOf(s) === 'traitLucky'
+    && autoCps(s) > cpsBeforeTrait * 1.05 && clickValue(s) < clickBeforeTrait
+    && traitMods(s).autoMult === BALANCE.traitLuckyAutoMult);
+  // mini-spec: station hits 10 units -> offer pulled in, ahead of dilemmas
+  s.stations.milkSaucer.owned = 10;
+  check('mini-spec pending at 10 units', pendingBuildChoice(s)?.id === 'miniSpec-milkSaucer');
+  tick(s, 1, () => 0.99, 30000); // pull-in frame
+  tick(s, BALANCE.buildChoiceDelaySec + 1, () => 0.99, 60000);
+  const miniOffer = getPendingDilemma(s);
+  check('mini-spec offered at 10 units, free', miniOffer?.id === 'miniSpec-milkSaucer'
+    && miniOffer.options.every((o) => o.costCoins === 0));
+  const stationCpsBefore = stationAutoCps(s, 'milkSaucer');
+  check('pick Crew mini: station auto surges',
+    chooseDilemma(s, 'miniCrew').ok && miniSpecOf(s, 'milkSaucer') === 'miniCrew'
+    && stationAutoCps(s, 'milkSaucer') > stationCpsBefore * 1.05);
+  // regular timed dilemma one interval after the last build pick
+  tick(s, BALANCE.dilemmaIntervalSec - 1, () => 0.99, 240000);
+  check('regular dilemma not yet', getPendingDilemma(s) === null);
+  tick(s, 2, () => 0.99, 242000);
   const pending = getPendingDilemma(s);
-  check('dilemma offered ~3min after first manager', pending !== null
+  check('regular dilemma offered ~3min after build picks', pending !== null
+    && !pending.id.startsWith('miniSpec-') && pending.id !== 'catTrait'
     && pending.options.length === 2
     && pending.options.every((o) => o.costCoins > 0));
   const autoOption = pending.options.find((o) => o.route === 'auto');
@@ -420,39 +454,66 @@ const check = (label, cond) => {
   check('chooseDilemma pays frozen cost + auto mods live', picked.ok
     && picked.cost === autoOption.costCoins
     && Math.abs(s.coins - (coinsBefore - autoOption.costCoins)) < 1e-6
-    && dilemmaMods(s).autoMult > 1 && autoCps(s) > cpsBefore
-    && getPendingDilemma(s) === null && s.dilemmasResolved === 1);
-  tick(s, BALANCE.dilemmaDurationSec + 1, () => 0.99, 400000);
-  check('dilemma mods expire', dilemmaMods(s).autoMult === 1);
+    && dilemmaMods(s).autoMult > BALANCE.traitLuckyAutoMult && autoCps(s) > cpsBefore
+    && getPendingDilemma(s) === null && s.dilemmasResolved === 3);
+  tick(s, BALANCE.dilemmaDurationSec + 1, () => 0.99, 430000);
+  check('timed mods expire, trait stays',
+    dilemmaMods(s).autoMult === BALANCE.traitLuckyAutoMult);
   // next offer arrives one interval after the pick; decline it
-  tick(s, 60, () => 0.99, 460000);
+  tick(s, 60, () => 0.99, 490000);
   check('next dilemma ~3min after pick', getPendingDilemma(s) !== null);
   check('declineDilemma skips free', declineDilemma(s).ok
     && getPendingDilemma(s) === null);
   // insufficient coins keeps the offer; expiry withdraws it without penalty
   s.coins = 100000;
   s.nextDilemmaAtSec = s.timeSec;
-  tick(s, 1, () => 0.99, 461000);
+  tick(s, 1, () => 0.99, 491000);
   const pending2 = getPendingDilemma(s);
   s.coins = 1;
   check('chooseDilemma insufficient keeps offer',
     !chooseDilemma(s, pending2.options[0].id).ok
     && getPendingDilemma(s) !== null);
-  tick(s, BALANCE.dilemmaOfferWindowSec + 1, () => 0.99, 600000);
+  tick(s, BALANCE.dilemmaOfferWindowSec + 1, () => 0.99, 620000);
   check('unpicked dilemma expires, next armed', getPendingDilemma(s) === null
     && s.nextDilemmaAtSec > s.timeSec);
   check('dilemma pool >= 6 route pairs', DILEMMAS.length >= 6
     && DILEMMAS.every((d) => d.options[0].route !== d.options[1].route));
   const round = deserialize(serialize(s), 700000);
-  check('dilemma fields survive save roundtrip', round.dilemmasResolved === 1
-    && round.dilemmaPicks.auto === 1);
+  check('build + dilemma fields survive save roundtrip',
+    round.dilemmasResolved === 3 && round.dilemmaPicks.auto === 3
+    && catTraitOf(round) === 'traitLucky'
+    && miniSpecOf(round, 'milkSaucer') === 'miniCrew');
   const legacy = JSON.parse(serialize(s));
   for (const k of ['runStartedAtSec', 'pendingDilemma', 'nextDilemmaAtSec',
     'dilemmaMods', 'dilemmasResolved', 'dilemmaPicks', 'visitStreakDays',
-    'lastVisitDay']) delete legacy[k];
+    'lastVisitDay', 'catTrait', 'miniSpecs']) delete legacy[k];
   const migrated = deserialize(JSON.stringify(legacy), 700000);
-  check('pre-dilemma save migrates with defaults', getPendingDilemma(migrated) === null
-    && migrated.dilemmasResolved === 0 && migrated.visitStreakDays === 0);
+  check('pre-build-choice save migrates, trait re-offered',
+    getPendingDilemma(migrated) === null && migrated.dilemmasResolved === 0
+    && catTraitOf(migrated) === null
+    && pendingBuildChoice(migrated)?.id === 'catTrait');
+  // Swift trait mechanism: combo builds 1.5x; Hand mini feeds taps, taxes auto
+  const sw = createState(0);
+  sw.catTrait = 'traitSwift';
+  click(sw, undefined, () => 0.99);
+  check('Swift trait combo builds 1.5x', sw.tapCombo === 1.5);
+  const hd = createState(0);
+  hd.stations.milkSaucer.owned = 10;
+  hd.stations.milkSaucer.manager = true;
+  const tapPlain = click(hd, undefined, () => 0.99).gained;
+  const autoPlain = stationAutoCps(hd, 'milkSaucer');
+  hd.miniSpecs = { milkSaucer: 'miniHand' };
+  check('Hand mini feeds taps, taxes station auto',
+    click(hd, undefined, () => 0.99).gained > tapPlain + 1.5
+    && stationAutoCps(hd, 'milkSaucer') < autoPlain);
+  const lk = createState(0);
+  lk.stations.espresso.owned = 5;
+  lk.catTrait = 'traitLucky';
+  check('Lucky trait unmanaged self-serve', autoCps(lk) > 0);
+  // prestige clears trait + mini-specs for a fresh build
+  s.runLifetime = 400e6;
+  check('prestige clears trait + mini-specs', prestige(s, mulberry32(5)).ok
+    && catTraitOf(s) === null && Object.keys(s.miniSpecs).length === 0);
 }
 { // welcomeBack: streak, clamps, double-claim, quote purity, milestone
   const day = 86400000;
@@ -557,6 +618,9 @@ check(`second prestige still positive (mult ${p2?.multiplierBefore.toFixed(2)}->
   && p2.recoverySec !== null && p2.recoverySec <= p2.runDurationSec);
 check(`greedy dilemmas resolved >=8 in 60m (got ${g.state.dilemmasResolved ?? 0})`,
   (g.state.dilemmasResolved ?? 0) >= 8);
+check(`greedy 2 build decisions inside 5min (trait ${mmss(g.firstTraitAt)}, mini ${mmss(g.firstMiniAt)})`,
+  g.firstTraitAt !== null && g.firstTraitAt <= 300
+  && g.firstMiniAt !== null && g.firstMiniAt <= 300);
 check('greedy unlocks all 8 stations within 60m',
   STATIONS.every((s) => g.unlockAt[s.id] !== undefined));
 check(`greedy not stuck at 60m (next buy ~${g.secsToNext.toFixed(0)}s away)`, g.secsToNext < 300);
