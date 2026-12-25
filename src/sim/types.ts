@@ -286,6 +286,11 @@ export interface GameState {
   dilemmasResolved?: number;
   /** Lifetime picks per route (kept across prestige). */
   dilemmaPicks?: Partial<Record<DilemmaRoute, number>>;
+  /** Timed-dilemma picks per route THIS run: each leaves a route mark that
+   *  feeds build synergy and biases the next dilemma pool. Reset on prestige. */
+  runDilemmaPicks?: Partial<Record<DilemmaRoute, number>>;
+  /** Last timed dilemma offered, so the synergy-biased pool never repeats it. */
+  lastDilemmaId?: string | null;
   /** Cat trait picked after the first hire ('traitSwift' | 'traitLucky'),
    *  permanent for the run, cleared on prestige. Null/absent = unpicked. */
   catTrait?: string | null;

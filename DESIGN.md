@@ -75,7 +75,7 @@ Added 2026-12-23 after QA scored build decisions 7/20 (all percentages, no
 differentiation, content exhausted in ~1h). Two real decisions, no filler:
 
 - **Station specialization** at 25 units, 1-of-2 per station, reset on
-  prestige (re-pick every run = different build). Steady branch x1.7 vs
+  prestige (re-pick every run = different build). Steady branch x1.62 vs
   mechanism branch tuned to expected ~x1.7–2.0 *only if played its way*:
   Warm Refill (tap pays 0.6s of Milk), Rush Roast / Rush Beacon (x5 during
   Rush Hour), Golden Crust (crit pays 12s of Croissant), VIP Slice (VIP tip
@@ -94,6 +94,19 @@ differentiation, content exhausted in ~1h). Two real decisions, no filler:
   VIP Feast (VIP tip +100%/stack and chains a mini Rush). All talent
   scaling is linear-additive — exponential stacking blew route spread to
   27x in bot testing.
+
+- **Build synergy （构筑共鸣， 2026-12-25)**: every committed choice (early
+  path, cat trait, mini-spec, specialization, talent stacks capped 3,
+  timed-dilemma picks this run capped 3) marks one route (click/auto/event).
+  Same-route marks stack into tiers — 4/5/6/7/8 marks = tier bonus
+  6/12/18/24/30% scaled by route scope (click x1.6, auto x0.25,
+  event x0.85 — auto synergy touches nearly all income, click only
+  tap-side); hybrid spreads forfeit the tiers. A tier-strength
+  leading route also bends the timed-dilemma pool toward cards offering it.
+  Identity (route + marks + multiplier) is permanently visible in the goal
+  bar, and every choice card previews its mark/tier change. Funded by
+  shaving trait/mini/steady-spec/dilemma flat boosts; balance bot keeps
+  route spread <=1.3 and first prestige in band.
 
 ## Prestige
 

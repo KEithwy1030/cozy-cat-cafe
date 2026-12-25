@@ -33,6 +33,15 @@ export interface AchDefView {
   progress: number; done: boolean; cur: number; target: number;
 }
 export interface StoryView { index: number; titleKey: string; text: Record<string, string> }
+export interface BuildView {
+  route: string | null;
+  marks: { click: number; auto: number; event: number };
+  mult: number; nextTierAt: number | null;
+}
+export interface SynergyPreviewView {
+  route: string; marksBefore: number; marksAfter: number;
+  multBefore: number; multAfter: number;
+}
 export interface GameView {
   coins: number; stars: number; perSecond: number; perSecondCalm: number; totalEarned: number; clicks: number;
   boostLeftSec: number; rushLeftSec: number; pawLeftSec: number; nextEventInSec: number;
@@ -41,6 +50,8 @@ export interface GameView {
   prestigeGain: number; stations: StationView[]; upgrades: UpgradeView[]; achievements: AchDefView[];
   pendingSpecs: SpecChoiceView[]; talentOffer: TalentView[]; talents: TalentView[];
   earlyPath: string | null; specsChosen: number;
+  /** 构筑身份：领先路线 + 三路线印记 + 当前共鸣倍率（身份牌用）。 */
+  build: BuildView;
 }
 export interface TickOut {
   event?: string; eventCoins: number; newAchievements: string[]; newStoryChapter: number;
@@ -109,6 +120,7 @@ export class Game {
         })),
         achievements: [], pendingSpecs: [], talentOffer: [], talents: [], earlyPath: null,
         specsChosen: 0,
+        build: { route: null, marks: { click: 0, auto: 0, event: 0 }, mult: 1, nextTierAt: null },
       };
     }
     const stations: StationView[] = STATION_IDS.map((id, i) => {
@@ -191,6 +203,17 @@ export class Game {
         .map((id: string) => talentView(id, 0)).filter(Boolean) as TalentView[],
       talents: Object.entries(s.talents ?? {})
         .map(([id, n]) => talentView(id, num(n))).filter(Boolean) as TalentView[],
+      build: (() => {
+        const b = api!.buildIdentity?.(s) ?? {};
+        return {
+          route: typeof b.route === 'string' ? b.route : null,
+          marks: {
+            click: num(b.marks?.click), auto: num(b.marks?.auto), event: num(b.marks?.event),
+          },
+          mult: num(b.mult, 1),
+          nextTierAt: typeof b.nextTierAt === 'number' ? b.nextTierAt : null,
+        };
+      })(),
     };
   }
 
@@ -221,6 +244,19 @@ export class Game {
         return Boolean(api.chooseEarlyPath(this.state, specId)?.ok);
       return Boolean(api.chooseSpecialization(this.state, SIM_ID[id], specId)?.ok);
     } catch { return false; }
+  }
+  /** 选卡预览：选这个选项后其路线印记/共鸣倍率怎么变（卡面展示用）。 */
+  synergyPreview(optionId: string): SynergyPreviewView | null {
+    if (!api) return null;
+    try {
+      const r = api.synergyPreview?.(this.state, optionId);
+      if (!r) return null;
+      return {
+        route: String(r.route), marksBefore: num(r.marksBefore),
+        marksAfter: num(r.marksAfter), multBefore: num(r.multBefore, 1),
+        multAfter: num(r.multAfter, 1),
+      };
+    } catch { return null; }
   }
   chooseTalent(talentId: string): boolean {
     if (!api) return false;

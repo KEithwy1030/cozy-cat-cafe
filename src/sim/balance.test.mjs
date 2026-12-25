@@ -19,6 +19,7 @@ import {
   chooseDilemma, declineDilemma, DILEMMAS, dilemmaMods, welcomeBack,
   calmIncomeRate, effectiveTalentCount, catTraitOf, miniSpecOf,
   pendingBuildChoice, traitMods, stationAutoCps,
+  routeMarks, synergyMults, synergyMultForMarks, buildIdentity, synergyPreview,
 } from './economy.ts';
 
 const CLICK_RATE = 1.5; // sustained clicks/sec, casual-player model
@@ -515,6 +516,53 @@ const check = (label, cond) => {
   check('prestige clears trait + mini-specs', prestige(s, mulberry32(5)).ok
     && catTraitOf(s) === null && Object.keys(s.miniSpecs).length === 0);
 }
+{ // build synergy: same-route marks stack into tiers, hybrid forfeits,
+  // dilemma picks mark + bend the pool, prestige resets run marks only
+  const s = createState(0);
+  s.catTrait = 'traitSwift';
+  s.miniSpecs = { milkSaucer: 'miniHand', espresso: 'miniHand', croissantOven: 'miniHand' };
+  check('synergy: 4 click marks = tier x1.096, identity click',
+    routeMarks(s).click === 4 && Math.abs(synergyMults(s).click - 1.096) < 1e-9
+    && buildIdentity(s).route === 'click' && Math.abs(buildIdentity(s).mult - 1.096) < 1e-9);
+  const hy = createState(0);
+  hy.catTrait = 'traitSwift';
+  hy.miniSpecs = { milkSaucer: 'miniCrew', espresso: 'miniHand' };
+  hy.specializations = { cakeStand: 'cakeVipSlice' };
+  check('synergy: hybrid spread reaches no tier',
+    synergyMults(hy).click === 1 && synergyMults(hy).auto === 1 && synergyMults(hy).event === 1);
+  check('synergy tiers monotonic capped',
+    synergyMultForMarks(3) === 1 && Math.abs(synergyMultForMarks(8) - 1.48) < 1e-9
+    && Math.abs(synergyMultForMarks(99) - 1.48) < 1e-9);
+  const pv = synergyPreview(s, 'milkWarmRefill');
+  check('synergy preview: spec pick 4->5 marks x1.096->x1.192',
+    pv.route === 'click' && pv.marksBefore === 4 && pv.marksAfter === 5
+    && Math.abs(pv.multBefore - 1.096) < 1e-9 && Math.abs(pv.multAfter - 1.192) < 1e-9);
+  // dilemma pool bias: event identity at tier -> offered card offers event,
+  // and picking it leaves a run mark
+  const ev = createState(0);
+  ev.stations.milkSaucer.owned = 10; ev.stations.milkSaucer.manager = true;
+  ev.specializations = { espresso: 'espressoRushRoast', cakeStand: 'cakeVipSlice',
+    iceCreamCart: 'iceCreamPawSundae', goldenCatStatue: 'statueRushBeacon' };
+  ev.talents = { vipFeast: 1 }; // extra event mark
+  ev.catTrait = 'traitSwift';
+  ev.miniSpecs = { milkSaucer: 'miniCrew', espresso: 'miniCrew', croissantOven: 'miniCrew' };
+  ev.coins = 1e6; ev.dilemmasResolved = 0; // seq 0 card has no event option
+  ev.nextDilemmaAtSec = 0;
+  tick(ev, 1, () => 0.99, 1000);
+  const offered = getPendingDilemma(ev);
+  check('synergy: dilemma pool bends to leading route',
+    offered && offered.options.some((o) => o.route === 'event'));
+  const evOpt = offered.options.find((o) => o.route === 'event');
+  check('synergy: dilemma pick leaves run mark',
+    chooseDilemma(ev, evOpt.id).ok && routeMarks(ev).event === 6
+    && Math.abs(synergyMults(ev).event - 1.153) < 1e-9);
+  const round = deserialize(serialize(ev));
+  check('synergy: run marks survive save roundtrip', routeMarks(round).event === 6);
+  ev.runLifetime = 400e6;
+  prestige(ev, mulberry32(9));
+  check('synergy: prestige clears run marks/specs, talent mark keeps identity',
+    routeMarks(ev).event === 1 && buildIdentity(ev).route === 'event');
+}
 { // welcomeBack: streak, clamps, double-claim, quote purity, milestone
   const day = 86400000;
   const base = day * 20000;
@@ -577,14 +625,16 @@ for (const [strategy, seed] of [['greedy', 42], ['random', 7], ['clickOnly', 1]]
 }
 
 // ------------------------------------------------------------ routes ---
-console.log('\n=== build routes: click vs auto vs event (60m, 3 seeds, median) ===');
+console.log('\n=== build routes: click vs auto vs event (60m, 5 seeds, median) ===');
 const routeMedians = {};
 for (const [name, route] of Object.entries(ROUTES)) {
-  const routeSeeds = process.env.ROUTE_SEEDS ? process.env.ROUTE_SEEDS.split(',').map(Number) : [42, 7, 123];
+  const routeSeeds = process.env.ROUTE_SEEDS ? process.env.ROUTE_SEEDS.split(',').map(Number) : [42, 7, 123, 999, 2024];
   const runs = routeSeeds.map((seed) => simulate('greedy', seed, route));
   const lifetimes = runs.map((r) => r.state.allTimeLifetime).sort((a, b) => a - b);
   routeMedians[name] = lifetimes[Math.floor(lifetimes.length / 2)];
   const r = runs[0];
+  const medAt = (m) => { const v = runs.map((x) => x.curve[m]?.lifetime ?? 0).sort((x, y) => x - y); return v[Math.floor(v.length / 2)]; };
+  console.log(`[${name}] median lifetime 20m=${fmt(medAt(20))} 30m=${fmt(medAt(30))} 45m=${fmt(medAt(45))} 60m=${fmt(medAt(60))}`);
   console.log(`[${name}] median lifetime@60m=${fmt(routeMedians[name])}`
     + ` (seeds ${lifetimes.map(fmt).join(' / ')})`
     + ` | seed42: prestiges ${r.state.prestigeCount} stars ${fmt(r.state.stars)}`
@@ -593,11 +643,11 @@ for (const [name, route] of Object.entries(ROUTES)) {
 }
 const routeValues = Object.values(routeMedians);
 const routeSpread = Math.max(...routeValues) / Math.min(...routeValues);
-console.log(`route spread max/min = ${routeSpread.toFixed(2)}x (acceptance <= 2.20x)`);
+console.log(`route spread max/min = ${routeSpread.toFixed(2)}x (acceptance <= 1.30x)`);
 
 const g = results.greedy;
 console.log('\n=== acceptance ===');
-check(`three build routes within 2.2x at 60m (got ${routeSpread.toFixed(2)}x)`, routeSpread <= 2.2);
+check(`three build routes within 1.3x at 60m (got ${routeSpread.toFixed(2)}x)`, routeSpread <= 1.3);
 // 首局路A 现行口径: first cat ~1min by design, greedy bot outruns humans;
 // the old 2:00-3:30 / 18:00-40:00 bands predated that pacing change.
 check(`greedy first manager 0:45-2:00 (got ${mmss(g.firstManagerAt)})`,

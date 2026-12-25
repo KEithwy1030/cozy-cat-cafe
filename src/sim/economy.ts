@@ -9,6 +9,7 @@ import type {
   DilemmaDef,
   DilemmaMods,
   DilemmaOptionDef,
+  DilemmaRoute,
   BuyResult,
   ClickResult,
   EventDef,
@@ -133,11 +134,11 @@ export const BALANCE = {
   adDoubleDurationSec: 4 * 3600,
   adInstantSec: 2 * 3600,
   /** Station specialization unlock: pick 1 of 2 branches at this many units.
-   *  Branch values are tuned so the steady branch (x1.7) and the mechanism
+   *  Branch values are tuned so the steady branch (x1.62 + synergy) and the mechanism
    *  branch (expected ~x1.7-1.9 under its own playstyle, less otherwise)
    *  are a real trade-off; route bots verify no route wins by >2x. */
   specUnlockOwned: 25,
-  specDoubleMultiplier: 1.7,
+  specDoubleMultiplier: 1.62,
   specClickFeedSec: 0.55,
   specRushSurgeMultiplier: 5,
   specCritLinkSec: 9,
@@ -182,15 +183,34 @@ export const BALANCE = {
   traitOfferDelaySec: 18,
   buildChoiceDelaySec: 25,
   buildChoiceReofferSec: 60,
-  traitSwiftClickMult: 1.24,
+  traitSwiftClickMult: 1.22,
   traitSwiftAutoMult: 0.9,
   traitLuckyClickMult: 0.85,
-  traitLuckyAutoMult: 1.1,
+  traitLuckyAutoMult: 1.06,
   traitLuckySelfServe: 0.1,
   miniSpecUnlockOwned: 10,
-  miniCrewAutoMult: 1.22,
+  miniCrewAutoMult: 1.16,
   miniHandAutoMult: 0.85,
   miniHandFeedSec: 0.1,
+  /** Build synergy （构筑共鸣）: every committed choice leaves a mark on one
+   *  route (early path / cat trait / mini-spec / specialization / prestige
+   *  talent stacks / timed-dilemma picks this run). Stacking marks on the
+   *  SAME route raises that route's multiplier in visible tiers; spreading
+   *  picks across routes forfeits the tiers. The leading route also biases
+   *  the timed-dilemma pool toward cards that offer it. Funded by shaving
+   *  the flat parts above (trait/mini/steady-spec/dilemma boosts) so first
+   *  prestige pacing and route spread stay put (balance bot). */
+  synergyTierMarks: [4, 5, 6, 7, 8],
+  synergyTierMults: [1.06, 1.12, 1.18, 1.24, 1.3],
+  /** Tier bonus scope per route: auto synergy touches nearly all income
+   *  (stations + guest service + offline), click only tap-side income and
+   *  event only party/VIP windows, so the same tier pays a scaled bonus
+   *  per route or the auto build runs away (balance bot). */
+  synergyBonusScale: { click: 1.6, auto: 0.25, event: 0.85 },
+  /** Talent stacks / dilemma picks counted as marks, per route (caps keep
+   *  either source from maxing synergy on its own). */
+  synergyTalentMarkCap: 3,
+  synergyDilemmaMarkCap: 3,
 } as const;
 
 export const STATIONS: StationDef[] = [
@@ -257,7 +277,7 @@ export const UPGRADE_BY_ID: Record<string, UpgradeDef> = Object.fromEntries(
 );
 
 // 16 specializations: one pair per station, picked at 25 units, reset on
-// prestige so every run can branch differently. The steady branch is x1.7;
+// prestige so every run can branch differently. The steady branch is x1.62 (synergy tops it up for auto stackers);
 // the mechanism branch only pays off if you play its way (tap / crit / event
 // timing / offline / staffing / stars). Terrace and Statue have no steady
 // branch at all — both sides change how the station earns.
@@ -335,23 +355,23 @@ const dilemma = (
 });
 export const DILEMMAS: DilemmaDef[] = [
   dilemma('counterRushVsCrewShift', 'Counter Rush or Crew Shift',
-    dilemmaOption('counterRush', 'click', 'Counter Rush', 2.0, 0.92, 1, 0.15),
-    dilemmaOption('crewShift', 'auto', 'Crew Shift', 0.6, 1.35, 1, 0.15)),
+    dilemmaOption('counterRush', 'click', 'Counter Rush', 1.95, 0.92, 1, 0.15),
+    dilemmaOption('crewShift', 'auto', 'Crew Shift', 0.6, 1.3, 1, 0.15)),
   dilemma('partyFlyersVsQuietHours', 'Party Flyers or Quiet Hours',
-    dilemmaOption('partyFlyers', 'event', 'Party Flyers', 0.9, 0.92, 1.5, 0.12),
-    dilemmaOption('quietHours', 'auto', 'Quiet Hours', 0.7, 1.32, 0.8, 0.12)),
+    dilemmaOption('partyFlyers', 'event', 'Party Flyers', 0.9, 0.92, 1.45, 0.12),
+    dilemmaOption('quietHours', 'auto', 'Quiet Hours', 0.7, 1.28, 0.8, 0.12)),
   dilemma('hostSpotlightVsBackRoom', 'Host Spotlight or Back Room',
-    dilemmaOption('hostSpotlight', 'click', 'Host Spotlight', 1.95, 0.92, 1.15, 0.15),
-    dilemmaOption('backRoomPrep', 'auto', 'Back Room Prep', 0.65, 1.38, 0.9, 0.15)),
+    dilemmaOption('hostSpotlight', 'click', 'Host Spotlight', 1.9, 0.92, 1.15, 0.15),
+    dilemmaOption('backRoomPrep', 'auto', 'Back Room Prep', 0.65, 1.32, 0.9, 0.15)),
   dilemma('goldenHourVsSteadyPaws', 'Golden Hour or Steady Paws',
-    dilemmaOption('goldenHour', 'event', 'Golden Hour', 1.1, 0.92, 1.55, 0.15),
-    dilemmaOption('steadyPaws', 'click', 'Steady Paws', 1.9, 0.93, 0.85, 0.15)),
+    dilemmaOption('goldenHour', 'event', 'Golden Hour', 1.1, 0.92, 1.48, 0.15),
+    dilemmaOption('steadyPaws', 'click', 'Steady Paws', 1.87, 0.93, 0.85, 0.15)),
   dilemma('napRotationVsTipJar', 'Nap Rotation or Tip Jar',
-    dilemmaOption('napRotation', 'auto', 'Nap Rotation', 0.75, 1.4, 1, 0.18),
-    dilemmaOption('tipJarTheatre', 'click', 'Tip Jar Theatre', 2.1, 0.9, 1.1, 0.18)),
+    dilemmaOption('napRotation', 'auto', 'Nap Rotation', 0.75, 1.34, 1, 0.18),
+    dilemmaOption('tipJarTheatre', 'click', 'Tip Jar Theatre', 2.05, 0.9, 1.1, 0.18)),
   dilemma('streetParadeVsSlowRoast', 'Street Parade or Slow Roast',
-    dilemmaOption('streetParade', 'event', 'Street Parade', 0.95, 0.92, 1.6, 0.18),
-    dilemmaOption('slowRoast', 'auto', 'Slow Roast', 0.8, 1.42, 0.75, 0.18)),
+    dilemmaOption('streetParade', 'event', 'Street Parade', 0.95, 0.92, 1.52, 0.18),
+    dilemmaOption('slowRoast', 'auto', 'Slow Roast', 0.8, 1.36, 0.75, 0.18)),
 ];
 export const DILEMMA_BY_ID: Record<string, DilemmaDef> = Object.fromEntries(
   DILEMMAS.map((d) => [d.id, d]),
@@ -450,18 +470,148 @@ export function traitMods(state: GameState): { clickMult: number; autoMult: numb
   }
 }
 
+// ---------- build synergy: route marks -> visible tier multiplier ----------
+// Every committed choice marks one route. Same-route marks stack into tiers
+// (BALANCE.synergyTierMarks/Mults) multiplying that route's income; a hybrid
+// spread never reaches the tiers. Marks: early path, cat trait, mini-specs,
+// specializations (by kind), prestige talent stacks (capped), timed-dilemma
+// picks this run (capped). The UI shows the identity + tier permanently and
+// previews the mark change on every choice card, so picks have a visible
+// long-term consequence beyond their immediate effect.
+export type BuildRoute = DilemmaRoute;
+export const BUILD_ROUTES: BuildRoute[] = ['click', 'auto', 'event'];
+
+export function specKindRoute(kind: SpecializationDef['kind']): BuildRoute {
+  switch (kind) {
+    case 'clickFeed': case 'critLink': case 'manualMaster': return 'click';
+    case 'rushSurge': case 'vipLink': case 'pawSurge': return 'event';
+    default: return 'auto'; // double / managerSynergy / offlineCalm / starResonance
+  }
+}
+
+/** Route a choice option id marks, across every choice surface. */
+export function buildRouteOfOption(optionId: string): BuildRoute | null {
+  if (optionId === 'goldenClaw' || optionId === 'traitSwift' || optionId === 'miniHand') return 'click';
+  if (optionId === 'quickPaws' || optionId === 'traitLucky' || optionId === 'miniCrew') return 'auto';
+  const spec = SPEC_BY_ID[optionId];
+  if (spec) return specKindRoute(spec.kind);
+  const talentDef = TALENT_BY_ID[optionId];
+  if (talentDef) return talentDef.route;
+  for (const d of DILEMMAS) {
+    const o = d.options.find((x) => x.id === optionId);
+    if (o) return o.route;
+  }
+  return null;
+}
+
+export function routeMarks(state: GameState): Record<BuildRoute, number> {
+  const marks: Record<BuildRoute, number> = { click: 0, auto: 0, event: 0 };
+  const path = earlyPath(state);
+  if (path) marks[path === 'goldenClaw' ? 'click' : 'auto'] += 1;
+  const trait = catTraitOf(state);
+  if (trait) marks[trait === 'traitSwift' ? 'click' : 'auto'] += 1;
+  for (const st of STATIONS) {
+    const mini = miniSpecOf(state, st.id);
+    if (mini) marks[mini === 'miniHand' ? 'click' : 'auto'] += 1;
+    const spec = specOf(state, st.id);
+    if (spec) marks[specKindRoute(spec.kind)] += 1;
+  }
+  const talentMarks: Record<BuildRoute, number> = { click: 0, auto: 0, event: 0 };
+  for (const [id, n] of Object.entries(state.talents ?? {})) {
+    const def = TALENT_BY_ID[id];
+    if (def && n > 0) talentMarks[def.route] += Math.floor(n);
+  }
+  for (const r of BUILD_ROUTES) {
+    marks[r] += Math.min(BALANCE.synergyTalentMarkCap, talentMarks[r]);
+    marks[r] += Math.min(BALANCE.synergyDilemmaMarkCap,
+      Math.max(0, Math.floor(state.runDilemmaPicks?.[r] ?? 0)));
+  }
+  return marks;
+}
+
+/** Tier multiplier for a route with this many marks (1 below first tier),
+ *  bonus scaled by how much of total income that route's multiplier touches. */
+export function synergyMultForMarks(marks: number, route: BuildRoute = 'click'): number {
+  let mult = 1;
+  BALANCE.synergyTierMarks.forEach((need, i) => {
+    if (marks >= need) mult = BALANCE.synergyTierMults[i]!;
+  });
+  return 1 + (mult - 1) * BALANCE.synergyBonusScale[route];
+}
+
+export function synergyMults(state: GameState): Record<BuildRoute, number> {
+  const marks = routeMarks(state);
+  return {
+    click: synergyMultForMarks(marks.click, 'click'),
+    auto: synergyMultForMarks(marks.auto, 'auto'),
+    event: synergyMultForMarks(marks.event, 'event'),
+  };
+}
+
+export interface BuildIdentity {
+  /** Strictly-leading route, or null when tied / no marks yet. */
+  route: BuildRoute | null;
+  marks: Record<BuildRoute, number>;
+  mults: Record<BuildRoute, number>;
+  /** Leading route's current tier multiplier (1 if none / below tier). */
+  mult: number;
+  /** Marks the leading route needs for its next tier, null at max tier. */
+  nextTierAt: number | null;
+}
+
+/** Current build identity for the HUD chip + dilemma-pool bias. */
+export function buildIdentity(state: GameState): BuildIdentity {
+  const marks = routeMarks(state);
+  const mults = synergyMults(state);
+  const sorted = [...BUILD_ROUTES].sort((a, b) => marks[b] - marks[a]);
+  const route = marks[sorted[0]!] > 0 && marks[sorted[0]!] > marks[sorted[1]!]
+    ? sorted[0]! : null;
+  const leadMarks = route ? marks[route] : marks[sorted[0]!];
+  const nextTierAt = BALANCE.synergyTierMarks.find((need) => leadMarks < need) ?? null;
+  return { route, marks, mults, mult: route ? mults[route] : 1, nextTierAt };
+}
+
+/** What picking this option does to its route's marks/tier, for card preview.
+ *  Talent/dilemma marks respect their caps, so a capped pick honestly shows
+ *  no mark gain. Null for ids that mark no route. */
+export function synergyPreview(state: GameState, optionId: string):
+  { route: BuildRoute; marksBefore: number; marksAfter: number;
+    multBefore: number; multAfter: number } | null {
+  const route = buildRouteOfOption(optionId);
+  if (!route) return null;
+  const marksBefore = routeMarks(state)[route];
+  let gain = 1;
+  if (TALENT_BY_ID[optionId]) {
+    const stacks = Object.entries(state.talents ?? {})
+      .filter(([id]) => TALENT_BY_ID[id]?.route === route)
+      .reduce((n, [, v]) => n + Math.max(0, Math.floor(v)), 0);
+    if (stacks >= BALANCE.synergyTalentMarkCap) gain = 0;
+  } else if (DILEMMAS.some((d) => d.options.some((o) => o.id === optionId))) {
+    if ((state.runDilemmaPicks?.[route] ?? 0) >= BALANCE.synergyDilemmaMarkCap) gain = 0;
+  }
+  const marksAfter = marksBefore + gain;
+  return {
+    route, marksBefore, marksAfter,
+    multBefore: synergyMultForMarks(marksBefore, route),
+    multAfter: synergyMultForMarks(marksAfter, route),
+  };
+}
+
 /** Active route modifiers: timed dilemma mods folded with the permanent
- *  cat trait, so every existing click/auto/event site sees both. */
+ *  cat trait and build-synergy tiers, so every existing click/auto/event
+ *  site sees all three. */
 export function dilemmaMods(state: GameState): DilemmaMods {
   const m = state.dilemmaMods;
   const timed = m && state.timeSec < m.untilSec
     ? m : { clickMult: 1, autoMult: 1, eventMult: 1, untilSec: 0, sourceId: '' };
   const trait = traitMods(state);
-  if (trait.clickMult === 1 && trait.autoMult === 1) return timed;
+  const syn = synergyMults(state);
+  if (trait.clickMult === 1 && trait.autoMult === 1
+    && syn.click === 1 && syn.auto === 1 && syn.event === 1) return timed;
   return {
-    clickMult: timed.clickMult * trait.clickMult,
-    autoMult: timed.autoMult * trait.autoMult,
-    eventMult: timed.eventMult,
+    clickMult: timed.clickMult * trait.clickMult * syn.click,
+    autoMult: timed.autoMult * trait.autoMult * syn.auto,
+    eventMult: timed.eventMult * syn.event,
     untilSec: timed.untilSec, sourceId: timed.sourceId,
   };
 }
@@ -510,6 +660,11 @@ export function chooseDilemma(state: GameState, optionId: string): BuyResult {
       eventMult: option.eventMult,
       untilSec: state.timeSec + option.durationSec, sourceId: option.id,
     };
+    // Long-term consequence: the pick marks its route for the rest of the
+    // run (synergy tiers + dilemma-pool bias), not just the timed window.
+    const runPicks = { ...(state.runDilemmaPicks ?? {}) };
+    runPicks[option.route] = (runPicks[option.route] ?? 0) + 1;
+    state.runDilemmaPicks = runPicks;
   }
   state.pendingDilemma = null;
   state.nextDilemmaAtSec = state.timeSec + (pendingBuildChoice(state)
@@ -535,7 +690,20 @@ export function declineDilemma(state: GameState): BuyResult {
 function offerDilemma(state: GameState): void {
   // Build decisions queue ahead of regular timed dilemmas.
   const seq = state.dilemmasResolved ?? 0;
-  const def = pendingBuildChoice(state) ?? DILEMMAS[seq % DILEMMAS.length]!;
+  let timed = DILEMMAS[seq % DILEMMAS.length]!;
+  // Synergy consequence: once a route leads at tier strength, the pool
+  // bends toward cards that offer that route (never the same card twice in
+  // a row), so committing to a build changes what the game offers next.
+  const identity = buildIdentity(state);
+  if (identity.route && identity.marks[identity.route] >= BALANCE.synergyTierMarks[0]) {
+    for (let i = 0; i < DILEMMAS.length; i++) {
+      const cand = DILEMMAS[(seq + i) % DILEMMAS.length]!;
+      if (cand.id !== state.lastDilemmaId
+        && cand.options.some((o) => o.route === identity.route)) { timed = cand; break; }
+    }
+  }
+  const def = pendingBuildChoice(state) ?? timed;
+  if (!isBuildChoiceId(def.id)) state.lastDilemmaId = def.id;
   const optionCosts: Record<string, number> = {};
   for (const o of def.options) {
     optionCosts[o.id] = Math.floor(state.coins * o.costCoinFraction);
@@ -854,6 +1022,8 @@ export function createState(nowEpochMs: number = Date.now()): GameState {
     dilemmaMods: null,
     dilemmasResolved: 0,
     dilemmaPicks: {},
+    runDilemmaPicks: {},
+    lastDilemmaId: null,
     catTrait: null,
     miniSpecs: {},
     visitStreakDays: 0,
@@ -986,6 +1156,15 @@ export function migrateSave(raw: unknown, nowEpochMs: number = Date.now()): Game
           if (n > 0) merged.dilemmaPicks[route] = n;
         }
       }
+      merged.runDilemmaPicks = {};
+      if (data.runDilemmaPicks && typeof data.runDilemmaPicks === 'object') {
+        for (const route of ['click', 'auto', 'event'] as const) {
+          const n = cleanInt(data.runDilemmaPicks[route]);
+          if (n > 0) merged.runDilemmaPicks[route] = n;
+        }
+      }
+      merged.lastDilemmaId = typeof data.lastDilemmaId === 'string'
+        && DILEMMA_BY_ID[data.lastDilemmaId] ? data.lastDilemmaId : null;
       merged.visitStreakDays = Math.min(3650, cleanInt(data.visitStreakDays));
       merged.lastVisitDay = typeof data.lastVisitDay === 'number'
         && Number.isFinite(data.lastVisitDay) ? Math.floor(data.lastVisitDay) : -1;
@@ -1252,6 +1431,7 @@ export function guestServiceCps(state: GameState, includeAd = true): number {
     // does not): early auto income is mostly guest service, so the trait
     // card's auto number must be true from the first hire.
     * traitMods(state).autoMult
+    * synergyMults(state).auto
     * (earlyPath(state) === 'quickPaws' ? BALANCE.earlyQuickGuestMultiplier : 1);
 }
 
@@ -1309,7 +1489,7 @@ export function manualPayout(state: GameState, id: StationId): number {
   const specMult = hasSpecKind(state, id, 'manualMaster')
     ? BALANCE.specManualMasterMultiplier : 1;
   return stationRawOutput(state, id) * BALANCE.manualPayoutSec * specMult
-    * baseMultiplier(state) * rushMultiplier(state);
+    * baseMultiplier(state) * rushMultiplier(state) * synergyMults(state).click;
 }
 
 // ----------------------------------------------------------------- buys ---
@@ -1472,15 +1652,15 @@ export function click(state: GameState, stationId?: StationId, rng: () => number
     for (const s of STATIONS) {
       if (miniSpecOf(state, s.id) === 'miniHand') {
         amount += stationRawOutput(state, s.id) * BALANCE.miniHandFeedSec
-          * baseMultiplier(state) * rushMultiplier(state);
+          * baseMultiplier(state) * rushMultiplier(state) * synergyMults(state).click;
       }
       const kind = specOf(state, s.id)?.kind;
       if (kind === 'clickFeed') {
         amount += stationRawOutput(state, s.id) * BALANCE.specClickFeedSec
-          * baseMultiplier(state) * rushMultiplier(state);
+          * baseMultiplier(state) * rushMultiplier(state) * synergyMults(state).click;
       } else if (kind === 'critLink' && crit) {
         amount += stationRawOutput(state, s.id) * BALANCE.specCritLinkSec
-          * baseMultiplier(state) * rushMultiplier(state);
+          * baseMultiplier(state) * rushMultiplier(state) * synergyMults(state).click;
       }
     }
     const gained = earn(state, Math.max(1, amount)); // a served guest never pays +0
@@ -1536,7 +1716,7 @@ function fireEvent(state: GameState, rng: () => number, nowEpochMs: number): { e
           tip += stationRawOutput(state, st.id) * BALANCE.specVipLinkSec * baseMultiplier(state);
         }
       }
-      coins = earn(state, tip);
+      coins = earn(state, tip * synergyMults(state).event);
     } else {
       // Return-hook: offline rate doubles for returns within the charge window.
       state.luckyNapUntilEpochMs = nowEpochMs + BALANCE.luckyNapChargeHours * 3600 * 1000;
@@ -1727,9 +1907,11 @@ export function prestigePreview(state: GameState): PrestigePreview {
   const runMinutes = Math.max(1,
     (state.timeSec - (state.runStartedAtSec ?? 0)) / 60);
   const ratio = multiplierAfter / Math.max(1, multiplierBefore);
+  // 0.60 calibrated on the balance bot: synergy marks + pool bias make the
+  // rebuild run recover faster than the pure multiplier model predicts.
   const estimatedRecoveryMinutes = starsGain < 1
     ? runMinutes
-    : Math.max(0.5, runMinutes / Math.sqrt(ratio) * 0.72);
+    : Math.max(0.5, runMinutes / Math.sqrt(ratio) * 0.6);
   return {
     starsGain,
     starsBefore: state.stars,
@@ -1760,6 +1942,7 @@ export function prestige(state: GameState, rng: () => number = Math.random): Pre
   state.pendingDilemma = null;
   state.nextDilemmaAtSec = null;
   state.dilemmaMods = null;
+  state.runDilemmaPicks = {}; // run marks reset; talent marks keep identity
   state.stations = emptyStations();
   state.upgrades = [];
   state.specializations = {};
@@ -1820,7 +2003,7 @@ export function offlineQuote(
   // Offline raw includes Calm Shift x5, Self-Service, mini-spec factor and
   // the trait auto multiplier; excludes ad/frenzy/rush/timed dilemma mods.
   const coins = (autoRawOutput(state, true) * prestigeMultiplier(state) * globalMultiplier(state)
-    * traitMods(state).autoMult
+    * traitMods(state).autoMult * synergyMults(state).auto
     + guestServiceCps(state, false)) * rate * creditedSec;
   return { coins, creditedSec, rate };
 }

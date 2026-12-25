@@ -384,6 +384,21 @@ async function boot(): Promise<void> {
   let dilemmaPillFor = '';
   let buildAutoShownFor = '';
   type DilemmaOpt = { id: string; icon: string; name: string; desc: string; cost?: string; gain?: string };
+  // 构筑共鸣预览行：选这张卡后其路线印记/倍率怎么变（所有选择卡共用）。
+  // 让每次取舍的长期后果在点下去之前就看得见。
+  const ROUTE_ICON: Record<string, string> = { click: '👆', auto: '🐾', event: '✨' };
+  function synergyLine(optionId: string): string | undefined {
+    const pv = game.synergyPreview(optionId);
+    if (!pv) return undefined;
+    const icon = ROUTE_ICON[pv.route] ?? '✨';
+    if (pv.multAfter > 1) return t('build.synergy.tier', {
+      icon, before: pv.marksBefore, after: pv.marksAfter, mult: pv.multAfter.toFixed(2),
+    });
+    if (pv.marksAfter < 4) return t('build.synergy.next', {
+      icon, before: pv.marksBefore, after: pv.marksAfter, next: 4,
+    });
+    return t('build.synergy.plain', { icon, before: pv.marksBefore, after: pv.marksAfter });
+  }
   function readDilemma(): { id: string; icon: string; title: string; body: string;
     options: DilemmaOpt[]; resolve: (id: string) => boolean } | null {
     const anyGame = game as unknown as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -418,16 +433,28 @@ async function boot(): Promise<void> {
       id: String(raw.id ?? 'dilemma'),
       icon: typeof raw.icon === 'string' ? raw.icon : '✨',
       title: txt(raw.titleKey ?? raw.nameKey, raw.title ?? raw.name) || t('dilemma.title'),
-      body: txt(raw.bodyKey ?? raw.descKey, raw.body ?? raw.desc),
+      body: (() => {
+        const base = txt(raw.bodyKey ?? raw.descKey, raw.body ?? raw.desc);
+        // 领先路线已达共鸣档：明说卡池已被构筑偏置（后果可见）
+        const b = gv().build;
+        const isTimed = raw.id !== 'catTrait' && !String(raw.id ?? '').startsWith('miniSpec-');
+        if (isTimed && b?.route && b.mult > 1) {
+          const route = t(`talent.route.${b.route}`);
+          return `${base} ${t('build.poolNote', { route })}`;
+        }
+        return base;
+      })(),
       options: raw.options.slice(0, 2).map((o: Record<string, any>) => { // eslint-disable-line @typescript-eslint/no-explicit-any
         // sim 抉择收益 = 路线倍率×时长，现场拼数字行（代价 costCoins 已冻结）
         const mults = (['click', 'auto', 'event'] as const)
           .filter((r) => typeof o[`${r}Mult`] === 'number' && o[`${r}Mult`] !== 1)
           .map((r) => `${t(`dilemma.route.${r}`)} ×${o[`${r}Mult`]}`);
-        const gain = mults.length
+        const baseGain = mults.length
           ? mults.join(' · ') + (o.durationSec
             ? ` · ${t('dilemma.duration', { n: Math.round(o.durationSec / 60) })}` : '')
           : amount('gain', o);
+        const syn = synergyLine(String(o.id ?? ''));
+        const gain = [baseGain, syn].filter(Boolean).join(' · ') || undefined;
         return {
           id: String(o.id ?? ''),
           icon: typeof o.icon === 'string' ? o.icon
@@ -551,6 +578,7 @@ async function boot(): Promise<void> {
               tag: t(`talent.route.${o.route}`),
               name: t(o.nameKey) === o.nameKey ? o.fallbackName : t(o.nameKey),
               desc: t(o.descKey) === o.descKey ? '' : t(o.descKey),
+              gain: synergyLine(o.id),
             })),
           });
           if (pick === '__later__') { choicesSnoozedUntil = Date.now() + 120000; break; }
@@ -575,6 +603,7 @@ async function boot(): Promise<void> {
               id: o.id, icon: SPEC_ICONS[o.id] ?? '⭐',
               name: t(o.nameKey) === o.nameKey ? o.fallbackName : t(o.nameKey),
               desc: t(o.descKey) === o.descKey ? '' : t(o.descKey),
+              gain: synergyLine(o.id),
             })),
           });
           if (pick === '__later__') { choicesSnoozedUntil = Date.now() + 120000; break; }

@@ -127,12 +127,13 @@ export class Hud {
   private stationEls = new Map<string, {
     root: HTMLElement; meta: HTMLElement; buy: HTMLButtonElement; hire: HTMLButtonElement;
     name: HTMLElement; desc: HTMLElement; ico: HTMLButtonElement; cd: HTMLElement;
+    stars: HTMLElement; prog: HTMLElement; progFill: HTMLElement;
   }>();
   private toastTimer = 0;
   private toastQueue: string[] = [];
   private toastShowing = false;
   // 增量渲染: 页签卡片按 id 复用, 每秒只改文本/状态, 不重建 DOM 丢焦点
-  private upgradeEls = new Map<string, { card: HTMLElement; btn: HTMLButtonElement; sig: string }>();
+  private upgradeEls = new Map<string, { card: HTMLElement; btn: HTMLButtonElement; sig: string; prog: HTMLElement; progFill: HTMLElement }>();
   private achEls = new Map<string, { row: HTMLElement; sig: string }>();
   private prestigeEls: {
     title: HTMLElement; desc: HTMLElement; preview: HTMLElement;
@@ -268,7 +269,8 @@ export class Hud {
       els.name.textContent = t(`station.${id}.name`);
       els.desc.textContent = t(`station.${id}.desc`);
     }
-    if (this.lastView) this.renderGoal(this.lastView); // 语言切换时目标条/气泡跟着换
+    this.buildChipSig = ''; // 语言切换时身份牌文案跟着换
+    if (this.lastView) { this.renderBuildChip(this.lastView); this.renderGoal(this.lastView); }
   }
 
   private buildTabs(): void {
@@ -363,6 +365,7 @@ export class Hud {
       }
     }
     this.prevPartyLeft = this.partyLeftSec;
+    this.renderBuildChip(v);
     $('coins').textContent = fmt(v.coins);
     $('rate').textContent = t('hud.perSecond', { n: fmtRate(v.perSecond) });
     $('stars').textContent = fmt(v.stars);
@@ -461,7 +464,9 @@ export class Hud {
           <button type="button" class="s-ico" style="background:${STATION_VISUAL[s.id].css}">${STATION_VISUAL[s.id].emoji}
             <img src="${ASSET_PATHS.station(s.id)}" alt="" loading="lazy" decoding="async" fetchpriority="low" onerror="this.remove()">
             <span class="s-cd"></span></button>
-          <div class="s-mid"><div class="s-name"></div><div class="s-desc"></div><div class="s-meta"></div></div>
+          <div class="s-mid"><div class="s-name"></div><div class="s-desc"></div><div class="s-meta"></div>
+            <div class="s-stars" aria-hidden="true"></div>
+            <div class="s-prog" aria-hidden="true"><i></i></div></div>
           <div class="s-btns"><button class="buy-btn"></button><button class="hire-btn"></button></div>`;
         shop.append(root);
         els = {
@@ -473,6 +478,9 @@ export class Hud {
           desc: root.querySelector('.s-desc')!,
           ico: root.querySelector('.s-ico')!,
           cd: root.querySelector('.s-cd')!,
+          stars: root.querySelector('.s-stars')!,
+          prog: root.querySelector('.s-prog')!,
+          progFill: root.querySelector('.s-prog>i')!,
         };
         // 禁用态可点给解释; 可买才真买 (键盘 Enter 同样走 click)
         const guard = (btn: HTMLButtonElement, fn: () => void) => () => {
@@ -489,6 +497,25 @@ export class Hud {
         this.refreshStaticText();
       }
       els.root.classList.toggle('locked', !s.unlocked);
+      // 游戏化呈现: 等级星级(1/10/25/50/100 里程碑) + 进度条(未开=攒钱, 已开=到下一里程碑)
+      const MILES = [1, 10, 25, 50, 100];
+      const filled = MILES.filter((m) => s.level >= m).length;
+      const starTxt = s.level > 0 ? '★'.repeat(filled) + '☆'.repeat(5 - filled) : '';
+      if (els.stars.textContent !== starTxt) els.stars.textContent = starTxt;
+      const nextMile = MILES.find((m) => s.level < m);
+      const prevMile = [...MILES].reverse().find((m) => s.level >= m) ?? 0;
+      const pct = !s.unlocked ? 0
+        : s.level === 0 ? Math.min(100, (v.coins / Math.max(1, s.cost)) * 100)
+        : nextMile ? ((s.level - prevMile) / (nextMile - prevMile)) * 100 : 100;
+      const pctKey = String(Math.round(pct * 2) / 2);
+      if (els.progFill.dataset.pct !== pctKey) {
+        els.progFill.dataset.pct = pctKey;
+        els.progFill.style.width = `${pctKey}%`;
+        els.prog.classList.toggle('full', pct >= 100);
+      }
+      els.root.classList.toggle('afford', s.unlocked
+        && (v.coins >= s.cost || (s.level > 0 && !s.manager && v.coins >= s.managerCost)));
+      els.root.classList.toggle('managed', !!s.manager);
       const prevStation = idx > 0 ? v.stations[idx - 1] : null;
       els.meta.textContent = s.level > 0
         ? `${t('shop.level', { n: s.level })} · `
@@ -644,15 +671,27 @@ export class Hud {
           }
           this.cb.onUpgrade(u.id);
         });
-        card.append(h, desc, btn);
+        const prog = document.createElement('div');
+        prog.className = 'u-prog'; prog.setAttribute('aria-hidden', 'true');
+        prog.innerHTML = '<i></i>';
+        card.append(h, desc, prog, btn);
         page.append(card);
-        els = { card, btn, sig: '' };
+        els = { card, btn, sig: '', prog, progFill: prog.querySelector('i')! };
         this.upgradeEls.set(u.id, els);
       }
       const isLater = !u.owned && (u.locked || u.cost > laterThreshold);
       if (isLater) laterCount++;
       els.card.style.display = isLater && !this.upgradesExpanded ? 'none' : '';
       els.card.classList.toggle('later', isLater);
+      els.card.classList.toggle('can-buy', !u.owned && !u.locked && v.coins >= u.cost);
+      els.card.classList.toggle('owned', !!u.owned);
+      const uPct = u.owned ? 100 : u.locked ? 0 : Math.min(100, (v.coins / Math.max(1, u.cost)) * 100);
+      const uKey = String(Math.round(uPct * 2) / 2);
+      if (els.progFill.dataset.pct !== uKey) {
+        els.progFill.dataset.pct = uKey;
+        els.progFill.style.width = `${uKey}%`;
+        els.prog.classList.toggle('full', uPct >= 100);
+      }
       // 可买按钮正常亮度; 只有真买不起/未解锁才降级
       const state = u.owned ? 'owned' : u.locked ? 'locked'
         : v.coins < u.cost ? 'saving' : 'can-buy';
@@ -944,6 +983,12 @@ export class Hud {
         background:linear-gradient(90deg,var(--gold),var(--green))}
       #goal-reward{font-size:12.5px;font-weight:800;color:var(--ink-dim);flex:1;min-width:0;
         text-align:right;line-height:1.3;overflow-wrap:break-word}
+      /* 构筑身份牌: 当前路线+印记+共鸣倍率常驻可见, 有印记才出现 */
+      #build-chip{flex:none;align-self:center;background:linear-gradient(180deg,#fff3d6,#ffe3a8);
+        border:2.5px solid var(--gold);border-radius:999px;padding:4px 11px;font-weight:900;
+        font-size:12.5px;color:var(--brown);white-space:nowrap;box-shadow:0 2px 0 #c9931a}
+      #build-chip.tier{background:linear-gradient(180deg,#ffe9a8,var(--gold));color:#6e452a}
+      @media (max-width:760px){#build-chip{font-size:11.5px;padding:3px 8px}}
       #star-label{font-size:11px;font-weight:900;opacity:.85}
       /* 非目标购买键视觉降级：半透明+去饱和，和目标键拉开差距，不诱导花攒站钱 */
       .buy-btn.muted,.hire-btn.muted{background:#e9dfc9;color:#b09a72;opacity:.5;
@@ -990,7 +1035,8 @@ export class Hud {
       <div class="goal-line"><span id="goal-label"></span><span id="goal-title"></span>
       <span id="goal-progress"></span></div>
       <div class="goal-sub"><div class="goal-track"><div id="goal-fill"></div></div>
-      <span id="goal-reward"></span></div></div>`;
+      <span id="goal-reward"></span></div></div>
+      <div id="build-chip" style="display:none"></div>`;
     $('topbar').after(bar); // 顶部常驻、占布局高度，不遮挡点按区
     const bubble = document.createElement('div');
     bubble.id = 'tutorial-bubble';
@@ -1158,6 +1204,37 @@ export class Hud {
         ? document.querySelector<HTMLElement>('.tab[data-tab="prestige"]')
         : $('tap-zone'),
     };
+  }
+
+  private buildChipSig = '';
+  /** 构筑身份牌：领先路线+印记数+共鸣倍率；均衡时显示三路线印记。
+   *  无印记（首局未选路线）不出现，不抢首分钟注意力。 */
+  private renderBuildChip(v: GameView): void {
+    const chip = document.getElementById('build-chip');
+    if (!chip) return;
+    const b = v.build;
+    const total = b ? b.marks.click + b.marks.auto + b.marks.event : 0;
+    if (!b || total === 0) { chip.style.display = 'none'; this.buildChipSig = ''; return; }
+    const sig = `${b.route}|${b.marks.click},${b.marks.auto},${b.marks.event}|${b.mult}`;
+    if (sig === this.buildChipSig) return;
+    this.buildChipSig = sig;
+    const t = this.t;
+    chip.style.display = '';
+    chip.classList.toggle('tier', b.mult > 1);
+    if (b.route) {
+      const route = t(`talent.route.${b.route}`);
+      const marks = b.marks[b.route as 'click' | 'auto' | 'event'];
+      chip.textContent = b.mult > 1
+        ? t('build.chipTier', { route, marks, mult: b.mult.toFixed(2) })
+        : t('build.chip', { route, marks });
+    } else {
+      chip.textContent = t('build.chipHybrid', {
+        click: b.marks.click, auto: b.marks.auto, event: b.marks.event,
+      });
+    }
+    chip.title = t('build.chipTitle', {
+      click: b.marks.click, auto: b.marks.auto, event: b.marks.event,
+    });
   }
 
   private renderGoal(v: GameView): void {
